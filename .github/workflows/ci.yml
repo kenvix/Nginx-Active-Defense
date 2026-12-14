@@ -35,12 +35,15 @@ jobs:
           )
           if ($moduleOptions.Count -eq 0) { throw 'No dynamic modules were found.' }
           Set-Location -LiteralPath 'nginx-src'
-          & ./configure --with-compat --with-http_realip_module --with-http_v2_module @moduleOptions
+          # The Nginx repository keeps configure in auto/; there is no top-level copy.
+          & ./auto/configure --with-compat --with-http_realip_module --with-http_v2_module @moduleOptions
           if ($LASTEXITCODE -ne 0) { throw 'Nginx configuration failed.' }
           & make -f objs/Makefile -j2 objs/nginx
           if ($LASTEXITCODE -ne 0) { throw 'Nginx build failed.' }
           Set-Location -LiteralPath $root
           python3 build.py nginx-src
+      - name: Check robots.txt responses and bait paths
+        run: python3 modules/honeypot/tests/robots.py nginx-src
       - name: Exercise module test suites
         run: python3 test.py nginx-src
       - name: Check HoneyPot LRU at one million entries
