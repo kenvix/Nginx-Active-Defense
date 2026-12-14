@@ -301,10 +301,9 @@ try:
 finally:
     if defense_proc.poll() is None:defense_proc.send_signal(signal.SIGQUIT)
     defense_proc.wait(timeout=5)
-bad_configs=(('honeypot_response invalid;','bad-response.conf'),
-             ('honeypot_active_defense_size 3k;','bad-size.conf'))
-for directive,name in bad_configs:
-    (defense_root/name).write_text(f"""
+def size_config(name,directive):
+    path=defense_root/name
+    path.write_text(f"""
 load_module {obj}/ngx_http_honeypot_module.so;
 events {{}}
 http {{
@@ -313,7 +312,18 @@ http {{
  server {{ listen 127.0.0.1:{port}; }}
 }}
 """)
-    assert sp.run([obj/'nginx','-p',str(defense_root),'-c',name,'-t'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode!=0,directive
+    return path
+for size in ('1m','1g','1048576','3M','1G','64g','65536m'):
+    name=size_config('ok-size.conf',f'honeypot_active_defense_size {size};').name
+    assert sp.run([obj/'nginx','-p',str(defense_root),'-c',name,'-t'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode==0,size
+bad_configs=(('honeypot_response invalid;','bad-response.conf'),
+             ('honeypot_active_defense_size 3k;','bad-size.conf'),
+             ('honeypot_active_defense_size 512k;','bad-size-half.conf'),
+             ('honeypot_active_defense_size 65g;','bad-size-max.conf'),
+             ('honeypot_active_defense_size g;','bad-size-bare.conf'))
+for directive,name in bad_configs:
+    path=size_config(name,directive)
+    assert sp.run([obj/'nginx','-p',str(defense_root),'-c',path.name,'-t'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode!=0,directive
 
 unban_root=Path(tempfile.mkdtemp(prefix='hp-unban-all-'))
 if os.getuid()==0:
