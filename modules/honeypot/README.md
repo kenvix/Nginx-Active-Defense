@@ -63,7 +63,7 @@ http {
 
 `honeypot_headers off;` 关闭技术标识。可选的 `honeypot_profile` 包括 thinkphp、php、laravel、wordpress 和 none。默认在启用防护的站点发送 ThinkPHP 标识。
 
-`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、带 `Content-Encoding: gzip` 和 `Cache-Control: no-store` 的高压缩比 gzip 响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时构建一次并由整个 `http {}` 使用它的所有站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压大小增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。`honeypot_active_defense_size` 只能在 `http {}` 中设置，用于调整解压大小：默认 `4g`，取值须为 `1m` 的整数倍，范围为 `1m` 至 `64g`。
+`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、带 `Content-Encoding: gzip` 和 `Cache-Control: no-store` 的高压缩比 gzip 响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时构建一次并由整个 `http {}` 使用它的所有站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压大小增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。`honeypot_active_defense_size` 只能在 `http {}` 中设置，用于调整解压大小：默认 4 GiB，取值须为 `1m` 的整数倍，范围为 `1m` 至 `65536m`（64 GiB）。Nginx 的尺寸解析函数只识别 `k` 和 `m` 后缀，**没有 `g`**，写 `1g`、`4g` 会得到 `invalid active defense size`，应写 `1024m`、`4096m` 或直接写字节数；`k` 必须凑满 1 MiB，`512k` 同样不合法。
 
 代理/CDN 识别沿用现有的可信代理配置（`honeypot_trusted_proxy`、`honeypot_proxy`、`honeypot_client_ip` 和 RealIP 等）。只要请求进入代理分支，就不受主动防御影响，仍收到原有的空 403 和 `no-store`，不会把高压缩比响应发给 CDN 边缘或写入共享缓存。未配置可信代理的直连站点会忽略任何转发头。主动防御会增加拒绝路径的出站流量，启用前应结合部署环境评估该开销。
 
