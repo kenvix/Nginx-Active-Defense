@@ -1,7 +1,7 @@
 name: Publish nginx HTTP/3
 on:
   schedule:
-    - cron: '23 19 * * *'
+    - cron: '23 19 * * 0'
   workflow_dispatch:
   push:
     branches: [main]
@@ -12,10 +12,20 @@ concurrency:
   group: docker-hub-nginx-latest
   cancel-in-progress: false
 jobs:
-  publish:
+  build:
     if: github.ref == 'refs/heads/main' && github.repository == 'kenvix/Nginx-Active-Defense'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     defaults:
       run:
         shell: pwsh
@@ -59,27 +69,46 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: ./upstream
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           pull: true
           load: true
-          tags: kenvix/nginx:latest
+          tags: kenvix/nginx:latest-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/kenvix/Nginx-Active-Defense
             org.opencontainers.image.revision=${{ github.sha }}
             io.kenvix.nginx.upstream=${{ steps.upstream.outputs.commit }}
-          cache-from: type=gha,scope=nginx-http3
-          cache-to: type=gha,scope=nginx-http3,mode=max
+          cache-from: type=gha,scope=nginx-http3-${{ matrix.arch }}
+          cache-to: type=gha,scope=nginx-http3-${{ matrix.arch }},mode=max
       - name: Verify default configuration and static directives
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          docker run --rm --entrypoint nginx kenvix/nginx:latest -t
+          docker run --rm --entrypoint nginx kenvix/nginx:latest-${{ matrix.arch }} -t
           $conf = Join-Path $env:RUNNER_TEMP 'modules.conf'
           Set-Content -LiteralPath $conf -Value 'events {} http { moenet off; honeypot standard; honeypot_robots bait; honeypot_response active_defense; honeypot_active_defense_size 1m; }'
-          docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest -t -c /tmp/modules.conf
+          docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest-${{ matrix.arch }} -t -c /tmp/modules.conf
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Publish latest
-        run: docker push kenvix/nginx:latest
+      - name: Publish ${{ matrix.arch }}
+        run: docker push kenvix/nginx:latest-${{ matrix.arch }}
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish multi-architecture latest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          docker buildx imagetools create -t kenvix/nginx:latest kenvix/nginx:latest-amd64 kenvix/nginx:latest-arm64
+          docker buildx imagetools inspect kenvix/nginx:latest

@@ -2,9 +2,9 @@
 
 ## Docker Hub 镜像
 
-使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 镜像。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)。无需配置 `load_module`。启用封禁前，先在容器外初始化共享表，再把表所在目录以可读写方式挂载到 `/run/honeypot`，并给容器内的 Nginx 用户授予读写权限。共享表需要兼容的系统 C 库和体系结构。
+使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。`latest` 是多架构清单，拉取时按宿主架构自动选择，也可用 `--platform` 显式指定。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)。无需配置 `load_module`。启用封禁前，先在容器外初始化共享表，再把表所在目录以可读写方式挂载到 `/run/honeypot`，并给容器内的 Nginx 用户授予读写权限。共享表需要兼容的系统 C 库和体系结构，必须与运行容器的架构一致，不同架构的表不能互换。
 
-[发布工作流](.github/workflows/docker.yml) 每天北京时间 03:23、主分支模块或发布流程变更时，以及手动触发时，读取上游默认分支的最新提交。构建完成后先检查原始配置和两个模块的指令，再使用仓库机密 `DOCKER_USERNAME` 和 `DOCKER_PASSWORD` 发布。上游提交记录在工作流摘要及镜像标签 `io.kenvix.nginx.upstream` 中。
+[发布工作流](.github/workflows/docker.yml) 每周一北京时间 03:23、主分支模块或发布流程变更时，以及手动触发时，读取上游默认分支的最新提交，在 amd64 与 arm64 的原生运行器上分别构建、校验后再合并为多架构清单。上游提交记录在工作流摘要及镜像标签 `io.kenvix.nginx.upstream` 中。
 
 本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。当前包含 [HoneyPot 蜜罐模块](modules/honeypot/README.md) 和 [MoeNet 网关模块](modules/moenet/README.md)，各模块的设计计划、实施台账、示例、部署文件和测试均保存在对应目录中。
 
