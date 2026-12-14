@@ -1,0 +1,29 @@
+[Unit]
+Description=Nginx HoneyPot shared table and SQLite writer
+Before=nginx.service
+After=local-fs.target
+
+[Service]
+Type=notify
+User=honeypot
+Group=honeypot
+UMask=0007
+RuntimeDirectory=honeypot
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=honeypot
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/honeypot/environment
+ExecStart=/usr/bin/honeypotctl serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,59 @@
+name: Linux integration
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  nginx:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        version: ['release-1.28.0', 'release-1.30.0']
+      fail-fast: false
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: nginx/nginx
+          ref: ${{ matrix.version }}
+          path: nginx-src
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev libsqlite3-dev zlib1g-dev nftables
+      - name: Build Nginx and all modules
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = $PWD.Path
+          $moduleOptions = @(
+            Get-ChildItem -LiteralPath (Join-Path $root 'modules') -Directory |
+              Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'config') } |
+              ForEach-Object { "--add-dynamic-module=$($_.FullName)" }
+          )
+          if ($moduleOptions.Count -eq 0) { throw 'No dynamic modules were found.' }
+          Set-Location -LiteralPath 'nginx-src'
+          & ./configure --with-compat --with-http_realip_module --with-http_v2_module @moduleOptions
+          if ($LASTEXITCODE -ne 0) { throw 'Nginx configuration failed.' }
+          & make -f objs/Makefile -j2 objs/nginx
+          if ($LASTEXITCODE -ne 0) { throw 'Nginx build failed.' }
+          Set-Location -LiteralPath $root
+          python3 build.py nginx-src
+      - name: Exercise module test suites
+        run: python3 test.py nginx-src
+      - name: Check HoneyPot LRU at one million entries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cc -Imodules/honeypot -O3 -std=gnu17 -pthread modules/honeypot/table.c modules/honeypot/tests/bench.c -o nginx-src/objs/bench
+          if ($LASTEXITCODE -ne 0) { throw 'LRU benchmark build failed.' }
+          ./nginx-src/objs/bench "$env:RUNNER_TEMP/lru-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nginx-modules-${{ matrix.version }}
+          path: |
+            nginx-src/objs/*.so
+            nginx-src/objs/honeypotctl
+            nginx-src/objs/honeypot-fw

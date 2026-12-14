@@ -1,0 +1,24 @@
+[Unit]
+Description=Nginx HoneyPot nftables synchronization
+After=honeypotd.service nftables.service
+Requires=honeypotd.service
+
+[Service]
+Type=simple
+User=honeypot
+Group=honeypot
+EnvironmentFile=/etc/honeypot/firewall
+ExecStart=/usr/libexec/honeypot-fw --apply --watch
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

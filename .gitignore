@@ -1,0 +1,8 @@
+nginx-src/
+build/
+*.o
+*.so
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
