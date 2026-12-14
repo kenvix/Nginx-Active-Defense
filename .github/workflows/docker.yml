@@ -1,0 +1,85 @@
+name: Publish nginx HTTP/3
+on:
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/docker.yml', 'modules/honeypot/**', 'modules/moenet/**']
+permissions:
+  contents: read
+concurrency:
+  group: docker-hub-nginx-latest
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'kenvix/Nginx-Active-Defense'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        id: upstream
+        with:
+          repository: macbre/docker-nginx-http3
+          path: upstream
+          persist-credentials: false
+      - name: Add static modules to the upstream build stage
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Resolve-Path -LiteralPath upstream/Dockerfile
+          $recipe = Get-Content -LiteralPath $file -Raw
+          $anchor = '&& ./auto/configure $CONFIG '
+          $pos = $recipe.IndexOf($anchor)
+          if ($pos -lt 0 -or $pos -ne $recipe.LastIndexOf($anchor)) {
+            throw 'Expected one upstream Nginx configure command'
+          }
+          $start = $recipe.LastIndexOf("`nRUN ", $pos)
+          if ($start -lt 0) { throw 'Cannot locate the Nginx build step' }
+          $flags = ''
+          foreach ($name in 'honeypot', 'moenet') {
+            $target = New-Item -ItemType Directory -Path "upstream/local-modules/$name"
+            $files = @('config', 'module.c')
+            if ($name -eq 'honeypot') { $files += 'table.c', 'table.h' }
+            foreach ($source in $files) {
+              Copy-Item -LiteralPath "modules/$name/$source" -Destination $target.FullName
+            }
+            $flags += "--add-module=/usr/src/local-modules/$name "
+          }
+          $recipe = $recipe.Replace($anchor, $anchor + $flags)
+          $recipe = $recipe.Insert($start + 1, "COPY local-modules/ /usr/src/local-modules/`n")
+          Set-Content -LiteralPath $file -Value $recipe -NoNewline -Encoding utf8NoBOM
+          "Upstream commit: ${{ steps.upstream.outputs.commit }}" >> $env:GITHUB_STEP_SUMMARY
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./upstream
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: kenvix/nginx:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/kenvix/Nginx-Active-Defense
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.kenvix.nginx.upstream=${{ steps.upstream.outputs.commit }}
+          cache-from: type=gha,scope=nginx-http3
+          cache-to: type=gha,scope=nginx-http3,mode=max
+      - name: Verify default configuration and static directives
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          docker run --rm --entrypoint nginx kenvix/nginx:latest -t
+          $conf = Join-Path $env:RUNNER_TEMP 'modules.conf'
+          Set-Content -LiteralPath $conf -Value 'events {} http { moenet off; honeypot standard; honeypot_robots bait; honeypot_response active_defense; honeypot_active_defense_size 1m; }'
+          docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest -t -c /tmp/modules.conf
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish latest
+        run: docker push kenvix/nginx:latest
