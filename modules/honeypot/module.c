@@ -12,15 +12,27 @@
 #define HP_DEFENSE_MIN HP_DEFENSE_UNIT
 #define HP_DEFENSE_MAX ((size_t) 64 << 30)
 #define HP_DEFENSE_DEFAULT ((size_t) 4 << 30)
+#define HP_DEFENSE_METHODS 3
+#define HP_DEFENSE_GZIP 0
+#define HP_DEFENSE_ZSTD 1
+#define HP_DEFENSE_BR 2
+#define HP_ZSTD_BLOCK ((size_t) 128 << 10)
+#define HP_BR_BLOCK ((size_t) 16 << 20)
 
 typedef struct {
+  ngx_uint_t method;
   size_t units;
   size_t total;
+  u_char *start;
+  size_t start_len;
   u_char *ending;
   size_t ending_len;
+  u_char *whole;
+  size_t whole_len;
 } hp_defense_payload;
 typedef struct {
   ngx_uint_t level;
+  ngx_uint_t require_encoding;
   ngx_uint_t robots;
   ngx_str_t robots_source, robots_text;
   ngx_array_t *trusted, *exclude, *direct;
@@ -33,7 +45,8 @@ typedef struct {
   ngx_str_t bait;
   ngx_uint_t response;
   size_t defense_size;
-  hp_defense_payload *defense;
+  size_t gzip_budget, zstd_budget, br_budget;
+  hp_defense_payload *defense[HP_DEFENSE_METHODS];
 } cfg;
 extern ngx_module_t ngx_http_honeypot_module;
 static table *db;
@@ -42,6 +55,47 @@ static u_char hp_defense_header[10];
 static u_char *hp_defense_unit, *hp_defense_group, *hp_defense_final;
 static size_t hp_defense_unit_len, hp_defense_group_len, hp_defense_final_len;
 static uLong hp_defense_unit_crc;
+static u_char hp_zstd_block[4] = {0x02, 0x00, 0x10, 0x00};
+static u_char hp_zstd_final[4] = {0x03, 0x00, 0x10, 0x00};
+static u_char *hp_zstd_group;
+static size_t hp_zstd_group_len;
+static const u_char hp_br_template[54] = {
+    0xcf, 0xff, 0xff, 0x7f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+    0xfe, 0x9f, 0xff, 0xff, 0xff, 0xf0, 0x4f, 0x00, 0xc4, 0x61, 0x01, 0x80,
+    0xee, 0xfd, 0x3f, 0xff, 0xff, 0xff, 0xe1, 0x9f, 0x00, 0x88, 0xc3, 0x22,
+    0x00, 0xdd, 0xfb, 0x7f, 0xfe, 0xff, 0xff, 0xc3, 0x3f, 0x01, 0x10, 0x87,
+    0x05, 0x00, 0xba, 0xf7, 0xff, 0x03};
+static const u_char hp_br_small[15][14] = {
+    {0x5f, 0xff, 0xff, 0x8f, 0x7f, 0x02, 0x20, 0x1e, 0x0b, 0x04, 0x72, 0xef,
+     0x1f, 0x00},
+    {0x9f, 0xff, 0xff, 0x1f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x03},
+    {0x9f, 0xff, 0xff, 0x2f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x05},
+    {0x9f, 0xff, 0xff, 0x3f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x07},
+    {0x9f, 0xff, 0xff, 0x4f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x09},
+    {0x9f, 0xff, 0xff, 0x5f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x0b},
+    {0x9f, 0xff, 0xff, 0x6f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x0d},
+    {0x9f, 0xff, 0xff, 0x7f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x0f},
+    {0x9f, 0xff, 0xff, 0x8f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x11},
+    {0x9f, 0xff, 0xff, 0x9f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x13},
+    {0x9f, 0xff, 0xff, 0xaf, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x15},
+    {0x9f, 0xff, 0xff, 0xbf, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x17},
+    {0x9f, 0xff, 0xff, 0xcf, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x19},
+    {0x9f, 0xff, 0xff, 0xdf, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x1b},
+    {0x9f, 0xff, 0xff, 0xef, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7,
+     0xfe, 0x1d}};
 #define HP_H3_FILTERS 10
 static const char *hp_h3_filter_names[HP_H3_FILTERS] = {
     "ngx_http_gzip_filter_module",    "ngx_http_gunzip_filter_module",
@@ -57,6 +111,12 @@ static ngx_conf_enum_t modes[] = {
     {ngx_string("0"), 0},        {ngx_string("1"), 1},
     {ngx_string("2"), 2},        {ngx_string("3"), 3},
     {ngx_string("4"), 4},        {ngx_string("5"), 5},
+    {ngx_null_string, 0}};
+enum { ACCEPT_GZIP = 1, ACCEPT_ZSTD = 2, ACCEPT_BR = 4, ACCEPT_ANY = 8 };
+static ngx_conf_enum_t encoding_modes[] = {
+    {ngx_string("off"), 0},
+    {ngx_string("gzip_or_zstd_or_br"), ACCEPT_GZIP | ACCEPT_ZSTD | ACCEPT_BR},
+    {ngx_string("zstd_or_br"), ACCEPT_ZSTD | ACCEPT_BR},
     {ngx_null_string, 0}};
 static ngx_conf_enum_t robots_modes[] = {
     {ngx_string("off"), 0}, {ngx_string("bait"), 1},
@@ -93,6 +153,26 @@ static char *defense_size(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
   c->defense_size = (size_t)n;
   return NGX_CONF_OK;
 }
+static char *defense_budget(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
+  cfg *c = data;
+  ngx_str_t *v = cf->args->elts;
+  size_t *slot = (size_t *)((char *)c + cmd->offset);
+  ssize_t n;
+  if (*slot != NGX_CONF_UNSET_SIZE)
+    return "is duplicate";
+  if ((v[1].len == 3 && !ngx_strncasecmp(v[1].data, (u_char *)"off", 3)) ||
+      (v[1].len == 1 && v[1].data[0] == '0')) {
+    *slot = 0;
+    return NGX_CONF_OK;
+  }
+  n = ngx_parse_size(&v[1]);
+  if (n == NGX_ERROR || n < (ssize_t)HP_DEFENSE_MIN ||
+      n > (ssize_t)HP_DEFENSE_MAX || n % (ssize_t)HP_DEFENSE_UNIT)
+    return "invalid active defense budget, expected off or a multiple of 1m "
+           "between 1m and 65536m";
+  *slot = (size_t)n;
+  return NGX_CONF_OK;
+}
 #define OPT(n, h, m, p)                                                        \
   {                                                                            \
     ngx_string("honeypot" n),                                                  \
@@ -101,12 +181,23 @@ static char *defense_size(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
   }
 static ngx_command_t commands[] = {
     OPT("", ngx_conf_set_enum_slot, level, modes),
+    OPT("_require_encoding", ngx_conf_set_enum_slot, require_encoding,
+        encoding_modes),
     OPT("_robots", ngx_conf_set_enum_slot, robots, robots_modes),
     OPT("_robots_source", ngx_conf_set_str_slot, robots_source, NULL),
     OPT("_response", ngx_conf_set_enum_slot, response, responses),
     {ngx_string("honeypot_active_defense_size"),
      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, defense_size,
      NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, defense_size), NULL},
+    {ngx_string("honeypot_active_defense_gzip_budget"),
+     NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, defense_budget,
+     NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, gzip_budget), NULL},
+    {ngx_string("honeypot_active_defense_zstd_budget"),
+     NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, defense_budget,
+     NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, zstd_budget), NULL},
+    {ngx_string("honeypot_active_defense_br_budget"),
+     NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, defense_budget,
+     NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, br_budget), NULL},
     OPT("_profile", ngx_conf_set_enum_slot, profile, profiles),
     OPT("_proxy", ngx_http_set_complex_value_slot, proxy, NULL),
     OPT("_client_ip", ngx_http_set_complex_value_slot, client, NULL),
@@ -135,12 +226,16 @@ static void *create(ngx_conf_t *cf) {
     c->late = NGX_CONF_UNSET;
     c->level = NGX_CONF_UNSET_UINT;
     c->robots = NGX_CONF_UNSET_UINT;
+    c->require_encoding = NGX_CONF_UNSET_UINT;
     c->headers = NGX_CONF_UNSET;
     c->duration = NGX_CONF_UNSET;
     c->exclude = NGX_CONF_UNSET_PTR;
     c->direct = NGX_CONF_UNSET_PTR;
     c->response = NGX_CONF_UNSET_UINT;
     c->defense_size = NGX_CONF_UNSET_SIZE;
+    c->gzip_budget = NGX_CONF_UNSET_SIZE;
+    c->zstd_budget = NGX_CONF_UNSET_SIZE;
+    c->br_budget = NGX_CONF_UNSET_SIZE;
   }
   return c;
 }
@@ -240,6 +335,7 @@ static char *merge(ngx_conf_t *cf, void *parent, void *child) {
   ngx_conf_merge_value(c->late, p->late, 0);
   ngx_conf_merge_uint_value(c->response, p->response, 0);
   ngx_conf_merge_uint_value(c->robots, p->robots, 0);
+  ngx_conf_merge_uint_value(c->require_encoding, p->require_encoding, 0);
   ngx_conf_merge_str_value(c->robots_source, p->robots_source, "");
   if (c->robots_source.len == 3 &&
       !ngx_strncmp(c->robots_source.data, "off", 3))
@@ -487,7 +583,7 @@ static uLong defense_crc(size_t units) {
   }
   return crc;
 }
-static hp_defense_payload *defense_build(ngx_conf_t *cf, size_t size) {
+static hp_defense_payload *defense_build_gzip(ngx_conf_t *cf, size_t size) {
   hp_defense_payload *p;
   size_t units = size / HP_DEFENSE_UNIT, total;
   u_char *q;
@@ -500,6 +596,9 @@ static hp_defense_payload *defense_build(ngx_conf_t *cf, size_t size) {
   p = ngx_pcalloc(cf->pool, sizeof(hp_defense_payload));
   if (!p)
     return NULL;
+  p->method = HP_DEFENSE_GZIP;
+  p->start = hp_defense_header;
+  p->start_len = sizeof(hp_defense_header);
   p->ending_len = hp_defense_final_len + 8;
   p->ending = ngx_pnalloc(cf->pool, p->ending_len);
   if (!p->ending)
@@ -520,6 +619,100 @@ static hp_defense_payload *defense_build(ngx_conf_t *cf, size_t size) {
   q[7] = (u_char)((isize >> 24) & 0xff);
   return p;
 }
+static ngx_int_t defense_zstd_template(ngx_conf_t *cf) {
+  hp_zstd_group_len = HP_DEFENSE_GROUP * sizeof(hp_zstd_block);
+  hp_zstd_group = ngx_pnalloc(cf->pool, hp_zstd_group_len);
+  if (!hp_zstd_group)
+    return NGX_ERROR;
+  for (ngx_uint_t i = 0; i < HP_DEFENSE_GROUP; i++)
+    ngx_memcpy(hp_zstd_group + i * sizeof(hp_zstd_block), hp_zstd_block,
+               sizeof(hp_zstd_block));
+  return NGX_OK;
+}
+static hp_defense_payload *defense_build_zstd(ngx_conf_t *cf, size_t size) {
+  hp_defense_payload *p;
+  size_t blocks, total, i;
+  u_char *q;
+  if (!hp_zstd_group || size % HP_ZSTD_BLOCK)
+    return NULL;
+  blocks = size / HP_ZSTD_BLOCK;
+  if (!blocks)
+    return NULL;
+  total = 14 + blocks * sizeof(hp_zstd_block);
+  p = ngx_pcalloc(cf->pool, sizeof(hp_defense_payload));
+  if (!p)
+    return NULL;
+  p->method = HP_DEFENSE_ZSTD;
+  p->units = blocks - 1;
+  p->total = total;
+  p->start = ngx_pnalloc(cf->pool, 14);
+  if (!p->start)
+    return NULL;
+  p->start_len = 14;
+  q = p->start;
+  q = ngx_cpymem(q, "\x28\xb5\x2f\xfd\xc0\x38", 6);
+  for (i = 0; i < 8; i++)
+    q[i] = (u_char)(((uint64_t)size >> (i * 8)) & 0xff);
+  p->ending = hp_zstd_final;
+  p->ending_len = sizeof(hp_zstd_final);
+  return p;
+}
+static void defense_copy_bits(u_char *dst, size_t *pos, const u_char *src,
+                              size_t from, size_t nbits) {
+  for (size_t i = 0; i < nbits; i++) {
+    size_t at = from + i;
+    if ((src[at >> 3] >> (at & 7)) & 1)
+      dst[(*pos + i) >> 3] |= (u_char)(1 << ((*pos + i) & 7));
+  }
+  *pos += nbits;
+}
+static hp_defense_payload *defense_build_br(ngx_conf_t *cf, size_t size) {
+  hp_defense_payload *p;
+  size_t blocks, bits, bytes, pos;
+  u_char *q;
+  if (!size)
+    return NULL;
+  p = ngx_pcalloc(cf->pool, sizeof(hp_defense_payload));
+  if (!p)
+    return NULL;
+  p->method = HP_DEFENSE_BR;
+  if (size < HP_BR_BLOCK) {
+    if (size % HP_DEFENSE_UNIT || size / HP_DEFENSE_UNIT > 15)
+      return NULL;
+    q = ngx_pnalloc(cf->pool, sizeof(hp_br_small[0]));
+    if (!q)
+      return NULL;
+    ngx_memcpy(q, hp_br_small[size / HP_DEFENSE_UNIT - 1],
+               sizeof(hp_br_small[0]));
+    p->whole = q;
+    p->whole_len = sizeof(hp_br_small[0]);
+    p->total = p->whole_len;
+    return p;
+  }
+  blocks = size / HP_BR_BLOCK;
+  bits = 4 + blocks * 105 + 2;
+  bytes = (bits + 7) / 8;
+  p->whole = ngx_pnalloc(cf->pool, bytes);
+  if (!p->whole)
+    return NULL;
+  ngx_memzero(p->whole, bytes);
+  pos = 0;
+  defense_copy_bits(p->whole, &pos, hp_br_template, 0, 4);
+  defense_copy_bits(p->whole, &pos, hp_br_template, 4, 105);
+  if (blocks >= 2)
+    defense_copy_bits(p->whole, &pos, hp_br_template, 109, 105);
+  if (blocks >= 3)
+    defense_copy_bits(p->whole, &pos, hp_br_template, 214, 105);
+  for (size_t i = 3; i < blocks; i++)
+    defense_copy_bits(p->whole, &pos, hp_br_template, 109, 105);
+  p->whole[pos >> 3] |= (u_char)(1 << (pos & 7));
+  pos++;
+  p->whole[pos >> 3] |= (u_char)(1 << (pos & 7));
+  pos++;
+  p->whole_len = bytes;
+  p->total = bytes;
+  return p;
+}
 static ngx_int_t defense_prepare(ngx_conf_t *cf,
                                  ngx_http_core_main_conf_t *m, cfg *mc) {
   ngx_http_core_srv_conf_t **cscfp = m->servers.elts;
@@ -537,13 +730,33 @@ static ngx_int_t defense_prepare(ngx_conf_t *cf,
   }
   if (mc->defense_size == NGX_CONF_UNSET_SIZE)
     mc->defense_size = HP_DEFENSE_DEFAULT;
+  if (mc->gzip_budget == NGX_CONF_UNSET_SIZE)
+    mc->gzip_budget = mc->defense_size;
+  if (mc->zstd_budget == NGX_CONF_UNSET_SIZE)
+    mc->zstd_budget = mc->defense_size;
+  if (mc->br_budget == NGX_CONF_UNSET_SIZE)
+    mc->br_budget = mc->defense_size;
   if (!need)
     return NGX_OK;
-  if (defense_template(cf) != NGX_OK)
-    return NGX_ERROR;
-  mc->defense = defense_build(cf, mc->defense_size);
-  if (!mc->defense)
-    return NGX_ERROR;
+  if (mc->gzip_budget) {
+    if (defense_template(cf) != NGX_OK)
+      return NGX_ERROR;
+    mc->defense[HP_DEFENSE_GZIP] = defense_build_gzip(cf, mc->gzip_budget);
+    if (!mc->defense[HP_DEFENSE_GZIP])
+      return NGX_ERROR;
+  }
+  if (mc->zstd_budget) {
+    if (defense_zstd_template(cf) != NGX_OK)
+      return NGX_ERROR;
+    mc->defense[HP_DEFENSE_ZSTD] = defense_build_zstd(cf, mc->zstd_budget);
+    if (!mc->defense[HP_DEFENSE_ZSTD])
+      return NGX_ERROR;
+  }
+  if (mc->br_budget) {
+    mc->defense[HP_DEFENSE_BR] = defense_build_br(cf, mc->br_budget);
+    if (!mc->defense[HP_DEFENSE_BR])
+      return NGX_ERROR;
+  }
   return NGX_OK;
 }
 static ngx_int_t defense_buf(ngx_http_request_t *r, ngx_chain_t **head,
@@ -573,7 +786,7 @@ static ngx_int_t defense_buf(ngx_http_request_t *r, ngx_chain_t **head,
   return NGX_OK;
 }
 static ngx_int_t defense_raw_header(ngx_http_request_t *r, size_t len,
-                                    ngx_buf_t **out) {
+                                    const ngx_str_t *encoding, ngx_buf_t **out) {
   u_char *p = ngx_pnalloc(r->pool, 512), *last;
   ngx_buf_t *b;
   if (!p)
@@ -596,8 +809,10 @@ static ngx_int_t defense_raw_header(ngx_http_request_t *r, size_t len,
   last = ngx_cpymem(last, "Cache-Control: no-store, private, max-age=0\r\n",
                     sizeof("Cache-Control: no-store, private, max-age=0\r\n") -
                         1);
-  last = ngx_cpymem(last, "Content-Encoding: gzip\r\n",
-                    sizeof("Content-Encoding: gzip\r\n") - 1);
+  last = ngx_cpymem(last, "Content-Encoding: ",
+                    sizeof("Content-Encoding: ") - 1);
+  last = ngx_copy(last, encoding->data, encoding->len);
+  last = ngx_cpymem(last, "\r\n", 2);
   last = ngx_cpymem(last, "\r\n", 2);
   b = ngx_calloc_buf(r->pool);
   if (!b)
@@ -609,37 +824,182 @@ static ngx_int_t defense_raw_header(ngx_http_request_t *r, size_t len,
   r->header_size = last - p;
   return NGX_OK;
 }
+static const ngx_str_t hp_encoding_names[HP_DEFENSE_METHODS] = {
+    ngx_string("gzip"), ngx_string("zstd"), ngx_string("br")};
+static ngx_int_t defense_qvalue(u_char *p, u_char *end) {
+  ngx_int_t whole = 0, frac = 0, digits = 0, q;
+  while (p < end && (*p == ' ' || *p == '\t'))
+    p++;
+  while (p < end && *p >= '0' && *p <= '9') {
+    if (whole < 100)
+      whole = whole * 10 + (*p - '0');
+    p++;
+  }
+  if (p < end && *p == '.') {
+    p++;
+    while (p < end && *p >= '0' && *p <= '9') {
+      if (digits < 3) {
+        frac = frac * 10 + (*p - '0');
+        digits++;
+      }
+      p++;
+    }
+  }
+  while (digits < 3) {
+    frac *= 10;
+    digits++;
+  }
+  q = whole * 1000 + frac;
+  if (q > 1000)
+    q = 1000;
+  return q;
+}
+static void defense_accept_encoding(ngx_http_request_t *r,
+                                    ngx_int_t q[HP_DEFENSE_METHODS]) {
+  ngx_uint_t i;
+  for (i = 0; i < HP_DEFENSE_METHODS; i++)
+    q[i] = -1;
+#if (NGX_HTTP_GZIP || NGX_HTTP_HEADERS)
+  ngx_table_elt_t *ae = r->headers_in.accept_encoding;
+  u_char *p, *end, *token, *token_end, *param, *param_end;
+  ngx_int_t qv, wildcard = -1;
+  if (!ae)
+    return;
+  p = ae->value.data;
+  end = p + ae->value.len;
+  while (p < end) {
+    while (p < end && (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' ||
+                       *p == '\n'))
+      p++;
+    if (p >= end)
+      break;
+    token = p;
+    while (p < end && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' &&
+           *p != '\r' && *p != '\n')
+      p++;
+    token_end = p;
+    qv = 1000;
+    while (p < end) {
+      while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        p++;
+      if (p >= end || *p == ',')
+        break;
+      if (*p != ';') {
+        while (p < end && *p != ',' && *p != ';')
+          p++;
+        continue;
+      }
+      p++;
+      while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+      param = p;
+      while (p < end && *p != ',' && *p != ';')
+        p++;
+      param_end = p;
+      while (param_end > param &&
+             (param_end[-1] == ' ' || param_end[-1] == '\t' ||
+              param_end[-1] == '\r' || param_end[-1] == '\n'))
+        param_end--;
+      if (param_end - param >= 2 && (param[0] == 'q' || param[0] == 'Q') &&
+          param[1] == '=')
+        qv = defense_qvalue(param + 2, param_end);
+    }
+    if (p < end && *p == ',')
+      p++;
+    for (i = 0; i < HP_DEFENSE_METHODS; i++)
+      if ((size_t)(token_end - token) == hp_encoding_names[i].len &&
+          !ngx_strncasecmp(token, hp_encoding_names[i].data,
+                           token_end - token))
+        q[i] = qv;
+    if (token_end - token == 1 && *token == '*')
+      wildcard = qv;
+  }
+  for (i = 0; i < HP_DEFENSE_METHODS; i++)
+    if (q[i] < 0 && wildcard >= 0)
+      q[i] = wildcard;
+#else
+  (void)r;
+#endif
+}
+static hp_defense_payload *defense_select(ngx_http_request_t *r, cfg *mc) {
+  static const ngx_uint_t order[HP_DEFENSE_METHODS] = {
+      HP_DEFENSE_BR, HP_DEFENSE_ZSTD, HP_DEFENSE_GZIP};
+  ngx_int_t q[HP_DEFENSE_METHODS], best = -1;
+  ngx_int_t found = -1;
+  ngx_uint_t i, method;
+  defense_accept_encoding(r, q);
+  for (i = 0; i < HP_DEFENSE_METHODS; i++) {
+    method = order[i];
+    if (mc->defense[method] && q[method] > 0 && q[method] > best) {
+      best = q[method];
+      found = (ngx_int_t)method;
+    }
+  }
+  if (found >= 0)
+    return mc->defense[found];
+  if (mc->defense[HP_DEFENSE_GZIP])
+    return mc->defense[HP_DEFENSE_GZIP];
+  if (mc->defense[HP_DEFENSE_ZSTD])
+    return mc->defense[HP_DEFENSE_ZSTD];
+  return mc->defense[HP_DEFENSE_BR];
+}
+static ngx_int_t defense_chain(ngx_http_request_t *r, hp_defense_payload *p,
+                               ngx_chain_t **head, ngx_chain_t **last) {
+  u_char *unit, *group;
+  size_t unit_len, group_len, groups, rem;
+  if (p->method == HP_DEFENSE_BR) {
+    if (!p->whole || !p->whole_len)
+      return NGX_ERROR;
+    return defense_buf(r, head, last, p->whole, p->whole_len, 1);
+  }
+  if (!p->start || !p->start_len || !p->ending || !p->ending_len)
+    return NGX_ERROR;
+  if (p->method == HP_DEFENSE_GZIP) {
+    unit = hp_defense_unit;
+    unit_len = hp_defense_unit_len;
+    group = hp_defense_group;
+    group_len = hp_defense_group_len;
+    if (!unit || !group)
+      return NGX_ERROR;
+  } else if (p->method == HP_DEFENSE_ZSTD) {
+    unit = hp_zstd_block;
+    unit_len = sizeof(hp_zstd_block);
+    group = hp_zstd_group;
+    group_len = hp_zstd_group_len;
+    if (!group)
+      return NGX_ERROR;
+  } else {
+    return NGX_ERROR;
+  }
+  if (defense_buf(r, head, last, p->start, p->start_len, 0) != NGX_OK)
+    return NGX_ERROR;
+  groups = p->units / HP_DEFENSE_GROUP;
+  rem = p->units % HP_DEFENSE_GROUP;
+  for (size_t i = 0; i < groups; i++)
+    if (defense_buf(r, head, last, group, group_len, 0) != NGX_OK)
+      return NGX_ERROR;
+  for (size_t i = 0; i < rem; i++)
+    if (defense_buf(r, head, last, unit, unit_len, 0) != NGX_OK)
+      return NGX_ERROR;
+  return defense_buf(r, head, last, p->ending, p->ending_len, 1);
+}
 static ngx_int_t defense(ngx_http_request_t *r) {
   cfg *mc = ngx_http_get_module_main_conf(r, ngx_http_honeypot_module);
-  hp_defense_payload *p = mc ? mc->defense : NULL;
+  hp_defense_payload *p = mc ? defense_select(r, mc) : NULL;
   ngx_chain_t *head = NULL, *last = NULL;
   ngx_chain_t *hcl = NULL;
   ngx_buf_t *raw = NULL;
   ngx_table_elt_t *h;
   ngx_int_t rc;
-  size_t groups, rem;
   ngx_uint_t direct = r->http_version == NGX_HTTP_VERSION_10 ||
                       r->http_version == NGX_HTTP_VERSION_11;
-  if (!p || !p->ending || !p->total || !p->units || !hp_defense_header[0] ||
-      !hp_defense_unit || !hp_defense_group)
+  if (!p || !p->total)
     return NGX_DECLINED;
-  groups = p->units / HP_DEFENSE_GROUP;
-  rem = p->units % HP_DEFENSE_GROUP;
-  if (defense_buf(r, &head, &last, hp_defense_header,
-                  sizeof(hp_defense_header), 0) != NGX_OK)
-    return NGX_DECLINED;
-  for (size_t i = 0; i < groups; i++)
-    if (defense_buf(r, &head, &last, hp_defense_group, hp_defense_group_len,
-                    0) != NGX_OK)
-      return NGX_DECLINED;
-  for (size_t i = 0; i < rem; i++)
-    if (defense_buf(r, &head, &last, hp_defense_unit, hp_defense_unit_len,
-                    0) != NGX_OK)
-      return NGX_DECLINED;
-  if (defense_buf(r, &head, &last, p->ending, p->ending_len, 1) != NGX_OK)
+  if (defense_chain(r, p, &head, &last) != NGX_OK)
     return NGX_DECLINED;
   if (direct) {
-    if (defense_raw_header(r, p->total, &raw) != NGX_OK)
+    if (defense_raw_header(r, p->total, &hp_encoding_names[p->method], &raw) !=
+        NGX_OK)
       return NGX_DECLINED;
     hcl = ngx_alloc_chain_link(r->pool);
     if (!hcl)
@@ -666,7 +1026,7 @@ static ngx_int_t defense(ngx_http_request_t *r) {
   ngx_memzero(h, sizeof(*h));
   h->hash = 1;
   ngx_str_set(&h->key, "Content-Encoding");
-  ngx_str_set(&h->value, "gzip");
+  h->value = hp_encoding_names[p->method];
   r->headers_out.content_encoding = h;
   r->keepalive = 0;
   r->disable_not_modified = 1;
@@ -742,6 +1102,9 @@ static ngx_int_t decoy(ngx_http_request_t *r, cfg *c) {
   ngx_http_finalize_request(r, rc);
   return NGX_DONE;
 }
+static ngx_module_t *realip_module;
+static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required);
+static ngx_int_t encoding_error(ngx_http_request_t *r);
 static ngx_int_t inspect(ngx_http_request_t *r, int late) {
   cfg *c = CONF(r);
   origin *src = ngx_http_get_module_ctx(r, ngx_http_honeypot_module);
@@ -751,7 +1114,8 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
   int rule, proxy = 0;
   ngx_str_t v;
   ngx_addr_t parsed;
-  if (c->late != late || !db || r != r->main || r->internal || !(k.a | k.b))
+  if (c->late != late || ((!db || !(k.a | k.b)) && !c->require_encoding) ||
+      r != r->main || r->internal)
     return NGX_DECLINED;
   if (!src)
     return NGX_DECLINED;
@@ -794,7 +1158,13 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
       return NGX_DECLINED;
     if (src)
       k = src->peer;
+    if (c->require_encoding &&
+        !(realip_module && ngx_http_get_module_ctx(r, (*realip_module))) &&
+        !accepts_encoding(r, c->require_encoding))
+      return encoding_error(r);
   }
+  if (!db || !(k.a | k.b))
+    return NGX_DECLINED;
   f = lookup(db, k, now, 1);
   if (f == UINT32_MAX || f == WHITE)
     return NGX_DECLINED;
@@ -815,6 +1185,104 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
          now);
   return rule == 7 ? reject(r, proxy) : block_response(r, proxy, c);
 }
+static u_char *skip_ows(u_char *p, u_char *end) {
+  while (p < end && (*p == ' ' || *p == '\t'))
+    p++;
+  return p;
+}
+
+/* Accept only a positive HTTP qvalue with at most three fractional digits. */
+static int positive_weight(u_char *p, u_char *end) {
+  if (p == end)
+    return 1;
+  if (*p++ != ';')
+    return 0;
+  p = skip_ows(p, end);
+  if (end - p < 3 || ngx_tolower(p[0]) != 'q' || p[1] != '=' ||
+      (p[2] != '0' && p[2] != '1'))
+    return 0;
+  int one = p[2] == '1', positive = one;
+  p += 3;
+  if (p < end && *p == '.') {
+    p++;
+    for (int i = 0; i < 3 && p < end && *p >= '0' && *p <= '9'; i++, p++) {
+      if (*p != '0') {
+        if (one)
+          return 0;
+        positive = 1;
+      }
+    }
+  }
+  return positive && skip_ows(p, end) == end;
+}
+
+static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required) {
+  ngx_uint_t seen = 0, accepted = 0;
+  for (ngx_list_part_t *part = &r->headers_in.headers.part; part;
+       part = part->next) {
+    ngx_table_elt_t *h = part->elts;
+    for (ngx_uint_t i = 0; i < part->nelts; i++) {
+      if (!h[i].hash || h[i].key.len != sizeof("Accept-Encoding") - 1 ||
+          ngx_strncasecmp(h[i].key.data, (u_char *)"Accept-Encoding",
+                          h[i].key.len))
+        continue;
+      u_char *p = h[i].value.data, *end = p + h[i].value.len;
+      while (p < end) {
+        u_char *last = ngx_strlchr(p, end, ',');
+        if (!last)
+          last = end;
+        u_char *start = skip_ows(p, last), *q = start;
+        while (q < last && *q != ';' && *q != ' ' && *q != '\t')
+          q++;
+        p = last < end ? last + 1 : end;
+        size_t len = q - start;
+        ngx_uint_t bit;
+        if (len == 1 && *start == '*')
+          bit = ACCEPT_ANY;
+        else if (len == 2 && !ngx_strncasecmp(start, (u_char *)"br", 2))
+          bit = ACCEPT_BR;
+        else if (len == 4 && !ngx_strncasecmp(start, (u_char *)"gzip", 4))
+          bit = ACCEPT_GZIP;
+        else if (len == 4 && !ngx_strncasecmp(start, (u_char *)"zstd", 4))
+          bit = ACCEPT_ZSTD;
+        else
+          continue;
+        seen |= bit;
+        if (positive_weight(skip_ows(q, last), last)) {
+          if (bit & required)
+            return 1;
+          accepted |= bit;
+        }
+      }
+    }
+  }
+  return (accepted & ACCEPT_ANY) && (required & ~seen);
+}
+
+static ngx_int_t encoding_error(ngx_http_request_t *r) {
+  ngx_table_elt_t *h = ngx_list_push(&r->headers_out.headers);
+  if (!h)
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  ngx_memzero(h, sizeof(*h));
+  h->hash = 1;
+  ngx_str_set(&h->key, "Vary");
+  ngx_str_set(&h->value, "Accept-Encoding");
+  h = ngx_list_push(&r->headers_out.headers);
+  if (!h)
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  ngx_memzero(h, sizeof(*h));
+  h->hash = 1;
+  ngx_str_set(&h->key, "Cache-Control");
+  ngx_str_set(&h->value, "no-store");
+  ngx_http_complex_value_t body;
+  ngx_str_t type = ngx_string("text/plain; charset=utf-8");
+  ngx_memzero(&body, sizeof(body));
+  ngx_str_set(&body.value, "406 Not Acceptable\n");
+  ngx_int_t rc = ngx_http_send_response(r, 406, &type, &body);
+  ngx_http_finalize_request(r, rc);
+  return NGX_DONE;
+}
+
 static ngx_int_t handle_request(ngx_http_request_t *r, int late) {
   cfg *c = CONF(r);
   ngx_http_complex_value_t body;
@@ -893,9 +1361,12 @@ static ngx_int_t init(ngx_conf_t *cf) {
   ngx_uint_t i;
   for (i = 0; i < HP_H3_FILTERS; i++)
     hp_h3_filter_ctx[i] = -1;
+  realip_module = NULL;
   for (module = cf->cycle->modules; *module; module++) {
     if ((*module)->type != NGX_HTTP_MODULE || (*module)->name == NULL)
       continue;
+    if (ngx_strcmp((*module)->name, "ngx_http_realip_module") == 0)
+      realip_module = *module;
     for (i = 0; i < HP_H3_FILTERS; i++)
       if (ngx_strcmp((*module)->name, hp_h3_filter_names[i]) == 0)
         hp_h3_filter_ctx[i] = (ngx_int_t)(*module)->ctx_index;

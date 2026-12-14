@@ -4,9 +4,25 @@ Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有�
 
 [实施计划](docs/PLAN.md) · [实施及测试台账](docs/LEDGER.md) · [代理配置示例](examples/proxy.conf)
 
+## 客户端压缩能力检查
+
+在 `http` 或 `server` 中设置 `honeypot_require_encoding`。虚拟主机默认继承全局设置，可单独修改或关闭。
+
+| 取值 | 客户端须接受的响应编码 |
+| --- | --- |
+| `off`（默认） | 不检查 |
+| `gzip_or_zstd_or_br` | gzip、zstd、br 中至少一种 |
+| `zstd_or_br` | zstd、br 中至少一种 |
+
+启用后，模块仅检查直连客户端主请求的 `Accept-Encoding`，检查顺序早于查询封禁表和检测诱饵。请求头缺失、为空或没有可接受的指定编码时，模块返回 `406 Not Acceptable`，不新增封禁。响应带有 `Vary: Accept-Encoding` 和 `Cache-Control: no-store`。此项检查独立于 `honeypot` 级别，不要求实际响应必须压缩。
+
+编码名称不区分大小写。权重为零的编码不可用，通配符 `*` 只匹配未单独列出的编码。例如，`gzip, br;q=0, zstd;q=0` 只满足第一档要求。
+
+HoneyPot 识别出反向代理、RealIP 已接管客户端地址或连接使用 PROXY protocol 时，模块跳过压缩能力检查。仅发送未经信任的 `X-Forwarded-For` 不会获得豁免。若代理变量在 rewrite 阶段赋值，请同时设置 `honeypot_after_rewrite on;`，并注意提前执行的 `return` 会结束请求。
+
 ## 编译
 
-在 Linux 中准备与目标 Nginx 匹配的源码、C 编译器、Rust 1.75 或更新版本、Python 3、SQLite、PCRE2 和 zlib 开发文件。使用 Nginx 原有的配置参数，加入 `--with-compat`、`--with-http_realip_module` 和 `--add-dynamic-module=仓库绝对路径/modules/honeypot`。在已配置的构建目录生成 `objs/nginx`。完整示例见 [CI](../../.github/workflows/ci.yml)。
+在 Linux 中准备与目标 Nginx 匹配的源码、C 编译器、Rust 1.75 或更新版本、Python 3、SQLite、PCRE2 和 zlib 开发文件；集成测试另需 `zstd` 和 `brotli` 命令。使用 Nginx 原有的配置参数，加入 `--with-compat`、`--with-http_realip_module` 和 `--add-dynamic-module=仓库绝对路径/modules/honeypot`。在已配置的构建目录生成 `objs/nginx`。完整示例见 [CI](../../.github/workflows/ci.yml)。
 
 在仓库根目录执行下列统一构建与测试命令，其中路径为已配置的 Nginx 源码目录。
 
@@ -63,7 +79,18 @@ http {
 
 `honeypot_headers off;` 关闭技术标识。可选的 `honeypot_profile` 包括 thinkphp、php、laravel、wordpress 和 none。默认在启用防护的站点发送 ThinkPHP 标识。
 
-`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、带 `Content-Encoding: gzip` 和 `Cache-Control: no-store` 的高压缩比 gzip 响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时构建一次并由整个 `http {}` 使用它的所有站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压大小增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。`honeypot_active_defense_size` 只能在 `http {}` 中设置，用于调整解压大小：默认 4 GiB，取值须为 `1m` 的整数倍，范围为 `1m` 至 `65536m`（64 GiB）。Nginx 的尺寸解析函数只识别 `k` 和 `m` 后缀，**没有 `g`**，写 `1g`、`4g` 会得到 `invalid active defense size`，应写 `1024m`、`4096m` 或直接写字节数；`k` 必须凑满 1 MiB，`512k` 同样不合法。
+`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、`Cache-Control: no-store`、按 `Accept-Encoding` 选择 `Content-Encoding: gzip`、`zstd` 或 `br` 的高压缩比响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时按 `http {}` 构建一次并由所有启用站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压预算增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。
+
+`Accept-Encoding` 中质量值最高的已启用方法优先；质量值相同时按 `br`、`zstd`、`gzip` 的压缩倍率优先。请求没有可接受的已启用方法时，依次回退到 `gzip`、`zstd`、`br` 中第一个已启用的方法。
+
+预算只能在 `http {}` 中设置，表示该方法解压后的目标字节数，取值须为 `1m` 的整数倍、范围为 `1m` 至 `65536m`（64 GiB），也可写 `off` 或 `0` 禁用该方法。Nginx 的尺寸解析函数只识别 `k` 和 `m` 后缀，**没有 `g`**，应写 `1024m`、`4096m` 或直接写字节数；`k` 必须凑满 1 MiB，`512k` 同样不合法。
+
+- `honeypot_active_defense_size`：未单独设置预算的方法使用的默认解压预算，默认 4 GiB；
+- `honeypot_active_defense_gzip_budget`：gzip 预算；
+- `honeypot_active_defense_zstd_budget`：zstd 预算；
+- `honeypot_active_defense_br_budget`：Brotli（br）预算。
+
+各方法均使用其格式允许的最高膨胀倍率构造：gzip 使用 9 级可重复 deflate 块；zstd 使用 128 KiB RLE 块，压缩后每块仅 4 字节；br 使用质量 11、24 位窗口的 16 MiB 元块模板，1 至 15 MiB 使用精确小模板，16 MiB 及以上按 16 MiB 向下取整（例如 `20010m` 实际解压 `20000m`）。`zstd` 和 `br` 显著减小同等解压预算下的出站和模板开销。
 
 代理/CDN 识别沿用现有的可信代理配置（`honeypot_trusted_proxy`、`honeypot_proxy`、`honeypot_client_ip` 和 RealIP 等）。只要请求进入代理分支，就不受主动防御影响，仍收到原有的空 403 和 `no-store`，不会把高压缩比响应发给 CDN 边缘或写入共享缓存。未配置可信代理的直连站点会忽略任何转发头。主动防御会增加拒绝路径的出站流量，启用前应结合部署环境评估该开销。
 

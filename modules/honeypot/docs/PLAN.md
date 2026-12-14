@@ -2,6 +2,8 @@
 
 ## 主要接口
 
+`honeypot_require_encoding off|gzip_or_zstd_or_br|zstd_or_br` 适用于 `http` 和 `server`，默认关闭。模块在识别代理后检查直连主请求的响应编码声明。不满足要求时返回 406，跳过封禁表和诱饵检测。
+
 动态模块负责虚拟主机配置、真实地址选择、诱饵和全局封禁。共享 C 接口负责 IP 索引、容量淘汰和并发更新。Rust 后台程序保存 SQLite 数据，独立防火墙进程管理宿主机集合。命令行工具提供运行查询、手动封禁、放行和解除。
 
 目标部署平台为 Linux x86-64、ARM64、Docker bridge 和宿主机网络。构建覆盖 Nginx 稳定版与主线版，按目标 Nginx 编译参数生成动态模块。
@@ -14,7 +16,7 @@
 
 客户端地址来源可由 Nginx 变量指定。直连执行 444，可信代理返回禁止缓存的 403。HTTP 明确语法错误首次封禁全部站点，10 分钟内第二次同类错误才升级直连来源。普通业务状态码、连接中断和大正文不触发协议封禁。
 
-可选的 `honeypot_response active_defense`（主动防御，Active Defense）将直连拒绝响应替换为高压缩比 gzip 响应：每个 `http {}` 预构建固定大小的共享压缩模板，请求只组装只读输出链，默认解压量为 4 GiB，可由 http 级 `honeypot_active_defense_size` 调整。HTTP/1.x 响应直接构造并发送，绕过全部响应头/响应体过滤器，HTTP/2 与 HTTP/3 使用协议过滤器分帧；响应在输出完毕后关闭连接。可信代理/CDN 分支始终保留原来的空 403，诱饵路径及默认 `default` 响应不变。
+可选的 `honeypot_response active_defense`（主动防御，Active Defense）将直连拒绝响应替换为按 `Accept-Encoding` 选择的 gzip、zstd 或 br 高压缩比响应：每个 `http {}` 预构建固定大小的共享最高膨胀倍率模板，请求只组装只读输出链。`honeypot_active_defense_size` 和 `honeypot_active_defense_{gzip,zstd,br}_budget` 提供默认及每方法解压预算（支持 `off`）。HTTP/1.x 响应直接构造并发送，绕过全部响应头/响应体过滤器，HTTP/2 与 HTTP/3 使用协议过滤器分帧；响应在输出完毕后关闭连接。可信代理/CDN 分支始终保留原来的空 403，诱饵路径及默认 `default` 响应不变。
 
 ## 容量与持久化
 

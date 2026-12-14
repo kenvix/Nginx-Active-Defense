@@ -218,6 +218,9 @@ http {{
  access_log off;
  honeypot_table {defense_root}/table;
  honeypot_active_defense_size 3m;
+ honeypot_active_defense_gzip_budget 3m;
+ honeypot_active_defense_zstd_budget 36m;
+ honeypot_active_defense_br_budget 64m;
  honeypot_response active_defense;
  root {defense_root};
  gzip on;
@@ -233,15 +236,23 @@ http {{
  server {{ {listen} server_name plain; honeypot extreme; honeypot_response default; }}
 }}
 """)
-def assert_active_defense(result):
+def decompress_active_defense(encoding,body):
+    if encoding=='gzip':
+        assert body[:2]==b'\x1f\x8b',body[:10]
+        return gzip.decompress(body)
+    if encoding=='zstd':
+        assert body[:4]==b'\x28\xb5\x2f\xfd',body[:10]
+        return sp.run(['zstd','-d','-c'],input=body,stdout=sp.PIPE,stderr=sp.PIPE,check=True).stdout
+    assert encoding=='br',encoding
+    return sp.run(['brotli','-d','-c'],input=body,stdout=sp.PIPE,stderr=sp.PIPE,check=True).stdout
+def assert_active_defense(result,encoding='gzip',size=3*1024*1024):
     status,headers,body=result
     assert status==200,(status,headers)
-    assert headers.get('content-encoding')=='gzip',headers
+    assert headers.get('content-encoding')==encoding,headers
     assert headers.get('content-type','').startswith('text/html'),headers
     assert 'no-store' in headers.get('cache-control',''),headers
     assert int(headers['content-length'])==len(body),(headers.get('content-length'),len(body))
-    assert body[:2]==b'\x1f\x8b',body[:10]
-    assert gzip.decompress(body)==b'\0'*(3*1024*1024)
+    assert decompress_active_defense(encoding,body)==b'\0'*size
 def assert_active_defense_closes(host,path,source):
     with socket.create_connection(('127.0.0.1',port),timeout=4,source_address=(source,0)) as s:
         s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n'.encode())
@@ -280,6 +291,17 @@ try:
     assert_active_defense(exchange('shield','/index.html',source='127.0.0.2'))
     assert_active_defense_closes('shield','/index.html','127.0.0.2')
     assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'gzip'}))
+    gzip_result=exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'gzip'})
+    zstd_result=exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'zstd'})
+    br_result=exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'br'})
+    assert_active_defense(gzip_result,'gzip',3*1024*1024)
+    assert_active_defense(zstd_result,'zstd',36*1024*1024)
+    assert_active_defense(br_result,'br',64*1024*1024)
+    assert len(zstd_result[2])<len(gzip_result[2]),(len(zstd_result[2]),len(gzip_result[2]))
+    assert len(br_result[2])<len(zstd_result[2]),(len(br_result[2]),len(zstd_result[2]))
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'gzip, zstd, br'}),'br',64*1024*1024)
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'br;q=0, zstd;q=0.5, gzip;q=1'}),'gzip')
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'identity'}),'gzip')
     assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'If-Unmodified-Since':'Wed, 21 Oct 2015 07:28:00 GMT'}))
     assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'If-None-Match':'*'}))
     status,headers,body=exchange('shieldcdn','/probe.php','198.51.100.12')
@@ -302,7 +324,9 @@ finally:
     if defense_proc.poll() is None:defense_proc.send_signal(signal.SIGQUIT)
     defense_proc.wait(timeout=5)
 bad_configs=(('honeypot_response invalid;','bad-response.conf'),
-             ('honeypot_active_defense_size 3k;','bad-size.conf'))
+             ('honeypot_active_defense_size 3k;','bad-size.conf'),
+             ('honeypot_active_defense_zstd_budget 3k;','bad-zstd-budget.conf'),
+             ('honeypot_active_defense_br_budget 3k;','bad-br-budget.conf'))
 for directive,name in bad_configs:
     (defense_root/name).write_text(f"""
 load_module {obj}/ngx_http_honeypot_module.so;

@@ -22,7 +22,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcre2-dev libsqlite3-dev zlib1g-dev nftables
+          sudo apt-get install -y libpcre2-dev libsqlite3-dev zlib1g-dev nftables zstd brotli
       - name: Build Nginx and all modules
         run: |
           $ErrorActionPreference = 'Stop'
@@ -44,6 +44,8 @@ jobs:
           python3 build.py nginx-src
       - name: Check robots.txt responses and bait paths
         run: python3 modules/honeypot/tests/robots.py nginx-src
+      - name: Check direct client encoding requirements and proxy exemptions
+        run: python3 modules/honeypot/tests/require_encoding.py nginx-src
       - name: Exercise module test suites
         run: python3 test.py nginx-src
       - name: Check HoneyPot LRU at one million entries
