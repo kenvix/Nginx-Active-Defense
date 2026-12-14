@@ -1,4 +1,4 @@
-import http.client, ipaddress, os, signal, sqlite3, subprocess as sp, sys, tempfile, time, socket, threading
+import gzip, http.client, ipaddress, os, signal, sqlite3, subprocess as sp, sys, tempfile, time, socket, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 os.nice(19)
@@ -83,8 +83,8 @@ http {{
  }}
 }}
 """)
-def exchange(host,path,ip='',body=None,extra_headers=None):
-    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=4)
+def exchange(host,path,ip='',body=None,extra_headers=None,source=None):
+    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=4,source_address=(source,0) if source else None)
     try:
         headers={'Host':host,'X-Test-IP':ip,'X-Forwarded-For':ip}
         if extra_headers:headers.update(extra_headers)
@@ -97,8 +97,8 @@ def exchange(host,path,ip='',body=None,extra_headers=None):
         return r.status,response_headers,response_body
     except http.client.RemoteDisconnected:return 444,{},b''
     finally:conn.close()
-def req(host,path,ip='',body=None,extra_headers=None):
-    return exchange(host,path,ip,body,extra_headers)[0]
+def req(host,path,ip='',body=None,extra_headers=None,source=None):
+    return exchange(host,path,ip,body,extra_headers,source)[0]
 proc=sp.Popen([obj/'nginx','-p',str(root),'-c','nginx.conf'])
 try:
     for _ in range(100):
@@ -193,4 +193,125 @@ expected_ip=ipaddress.IPv6Address('::ffff:198.51.100.77').packed
 with sqlite3.connect(backup_dest) as conn:
     backup_row=conn.execute('SELECT flags FROM bans WHERE addr=?',(expected_ip,)).fetchone()
 assert backup_row and backup_row[0]>0,backup_row
+
+defense_root=Path(tempfile.mkdtemp(prefix='hp-defense-'))
+if os.getuid()==0:
+    import pwd
+    os.chown(defense_root,pwd.getpwnam('nobody').pw_uid,-1)
+os.environ.update(HP_TABLE=str(defense_root/'table'),HP_DB=str(defense_root/'db'),HP_CAP='16')
+ctl('init')
+if os.getuid()==0:os.chown(defense_root/'table',pwd.getpwnam('nobody').pw_uid,-1)
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    port=sock.getsockname()[1]
+(defense_root/'logs').mkdir()
+(defense_root/'index.html').write_text('normal')
+listen=f'listen 127.0.0.1:{port};'
+(defense_root/'nginx.conf').write_text(f"""
+load_module {obj}/ngx_http_honeypot_module.so;
+worker_processes 1;
+daemon off;
+error_log stderr crit;
+
+events {{}}
+http {{
+ access_log off;
+ honeypot_table {defense_root}/table;
+ honeypot_active_defense_size 3m;
+ honeypot_response active_defense;
+ root {defense_root};
+ gzip on;
+ gzip_vary on;
+ ssi on;
+ map $remote_addr $is_proxy {{ default 0; 127.0.0.1 1; }}
+ server {{ {listen} server_name shield; honeypot extreme; }}
+ server {{ {listen} server_name shieldcdn; honeypot extreme;
+  honeypot_trusted_proxy 127.0.0.1/32;
+  honeypot_proxy $is_proxy; honeypot_client_ip $http_x_test_ip;
+ }}
+ server {{ {listen} server_name shielddecoy; honeypot standard; }}
+ server {{ {listen} server_name plain; honeypot extreme; honeypot_response default; }}
+}}
+""")
+def assert_active_defense(result):
+    status,headers,body=result
+    assert status==200,(status,headers)
+    assert headers.get('content-encoding')=='gzip',headers
+    assert headers.get('content-type','').startswith('text/html'),headers
+    assert 'no-store' in headers.get('cache-control',''),headers
+    assert int(headers['content-length'])==len(body),(headers.get('content-length'),len(body))
+    assert body[:2]==b'\x1f\x8b',body[:10]
+    assert gzip.decompress(body)==b'\0'*(3*1024*1024)
+def assert_active_defense_closes(host,path,source):
+    with socket.create_connection(('127.0.0.1',port),timeout=4,source_address=(source,0)) as s:
+        s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n'.encode())
+        data=b''
+        while b'\r\n\r\n' not in data:
+            chunk=s.recv(65536)
+            assert chunk,'missing response'
+            data+=chunk
+        head,data=data.split(b'\r\n\r\n',1)
+        lines=head.split(b'\r\n')
+        assert lines[0]==b'HTTP/1.1 200 OK',lines[0]
+        headers={}
+        for line in lines[1:]:
+            key,value=line.split(b':',1)
+            headers[key.strip().lower()]=value.strip()
+        assert headers.get(b'connection',b'').lower()==b'close',headers
+        assert headers.get(b'content-encoding')==b'gzip',headers
+        size=int(headers[b'content-length'])
+        while len(data)<size:
+            chunk=s.recv(65536)
+            assert chunk,'short response'
+            data+=chunk
+        assert gzip.decompress(data)==b'\0'*(3*1024*1024)
+        assert s.recv(1)==b''
+
+defense_proc=sp.Popen([obj/'nginx','-p',str(defense_root),'-c','nginx.conf'])
+try:
+    for _ in range(100):
+        try:
+            if exchange('shield','/index.html',source='127.0.0.9')[0]==200:break
+        except ConnectionRefusedError:time.sleep(.02)
+    else:raise RuntimeError('defense nginx startup')
+    assert_active_defense(exchange('shield','/probe.php','198.51.100.11',source='127.0.0.2'))
+    assert ctl('check','127.0.0.2')=='9'
+    assert ctl('check','198.51.100.11')=='0'
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2'))
+    assert_active_defense_closes('shield','/index.html','127.0.0.2')
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'Accept-Encoding':'gzip'}))
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'If-Unmodified-Since':'Wed, 21 Oct 2015 07:28:00 GMT'}))
+    assert_active_defense(exchange('shield','/index.html',source='127.0.0.2',extra_headers={'If-None-Match':'*'}))
+    status,headers,body=exchange('shieldcdn','/probe.php','198.51.100.12')
+    assert status==403 and body==b'',(status,headers,body)
+    assert 'no-store' in headers.get('cache-control',''),headers
+    assert 'content-encoding' not in headers,headers
+    assert ctl('check','198.51.100.12')=='1'
+    status,headers,body=exchange('shieldcdn','/index.html','198.51.100.12')
+    assert status==403 and body==b'' and 'content-encoding' not in headers,(status,headers)
+    status,headers,body=exchange('shielddecoy','/.env',source='127.0.0.3')
+    assert status==200 and headers.get('content-encoding') is None,headers
+    assert b'APP_ENV=production' in body,body
+    status_path=next((line.split('=',1)[1] for line in body.decode().splitlines() if line.startswith('APP_STATUS_PATH=')),None)
+    assert status_path and status_path.startswith('/') and len(status_path)==33,body
+    assert_active_defense(exchange('shielddecoy',status_path,source='127.0.0.3'))
+    assert ctl('check','127.0.0.3')=='9'
+    assert exchange('plain','/probe.php',source='127.0.0.4')[0]==444
+    assert ctl('check','127.0.0.4')=='9'
+finally:
+    if defense_proc.poll() is None:defense_proc.send_signal(signal.SIGQUIT)
+    defense_proc.wait(timeout=5)
+bad_configs=(('honeypot_response invalid;','bad-response.conf'),
+             ('honeypot_active_defense_size 3k;','bad-size.conf'))
+for directive,name in bad_configs:
+    (defense_root/name).write_text(f"""
+load_module {obj}/ngx_http_honeypot_module.so;
+events {{}}
+http {{
+ honeypot_table {defense_root}/table;
+ {directive}
+ server {{ listen 127.0.0.1:{port}; }}
+}}
+""")
+    assert sp.run([obj/'nginx','-p',str(defense_root),'-c',name,'-t'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode!=0,directive
 print('PASS',ctl('status'))

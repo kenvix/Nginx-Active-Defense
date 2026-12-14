@@ -1,6 +1,6 @@
 # Nginx HoneyPot
 
-Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有使用同一份共享表的站点执行同一份 IP 封禁策略。直连请求命中后关闭连接，代理请求返回带有 `Cache-Control: no-store` 的 403。
+Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有使用同一份共享表的站点执行同一份 IP 封禁策略。直连请求命中后关闭连接，代理请求返回带有 `Cache-Control: no-store` 的 403。模块还可直接提供 robots.txt 诱饵规则，并可将拒绝响应改为高压缩比的主动防御载荷。
 
 [实施计划](docs/PLAN.md) · [实施及测试台账](docs/LEDGER.md) · [代理配置示例](examples/proxy.conf)
 
@@ -63,6 +63,12 @@ http {
 
 `honeypot_headers off;` 关闭技术标识。可选的 `honeypot_profile` 包括 thinkphp、php、laravel、wordpress 和 none。默认在启用防护的站点发送 ThinkPHP 标识。
 
+`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、带 `Content-Encoding: gzip` 和 `Cache-Control: no-store` 的高压缩比 gzip 响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时构建一次并由整个 `http {}` 使用它的所有站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压大小增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。`honeypot_active_defense_size` 只能在 `http {}` 中设置，用于调整解压大小：默认 `4g`，取值须为 `1m` 的整数倍，范围为 `1m` 至 `64g`。
+
+代理/CDN 识别沿用现有的可信代理配置（`honeypot_trusted_proxy`、`honeypot_proxy`、`honeypot_client_ip` 和 RealIP 等）。只要请求进入代理分支，就不受主动防御影响，仍收到原有的空 403 和 `no-store`，不会把高压缩比响应发给 CDN 边缘或写入共享缓存。未配置可信代理的直连站点会忽略任何转发头。主动防御会增加拒绝路径的出站流量，启用前应结合部署环境评估该开销。
+
+HTTP/1.x 的主动防御响应直接构造并发送响应头与响应体，绕过全部 Nginx 响应头/响应体过滤器，不执行 `add_header`、`add_trailer`、`gzip`、`gunzip`、`ssi` 或 `sub_filter` 等后处理，条件请求头也不会把响应改成 304 或 412。HTTP/2 与 HTTP/3 需要由 Nginx 的协议过滤器完成分帧：HTTP/2 响应体直接写入连接的发送链；HTTP/3 在生成响应头后清除内置内容转换过滤器的请求上下文，再交给 HTTP/3 分帧过滤器。HTTP/2 与 HTTP/3 的响应体不会经过内置内容转换过滤器。响应禁用 keep-alive：HTTP/1.x 返回 `Connection: close`，输出完毕后关闭连接。
+
 ## 接入已有代理脚本
 
 支持在 http 或 server 中配置。
@@ -117,6 +123,77 @@ honeypotctl unban 192.0.2.10
 使用 iptables 时安装 iptables、ip6tables 和 ipset，先运行 `honeypot-fw --iptables` 查看预览。使用 `--iptables --apply --watch` 将变更写入独立的 nhp_block4、nhp_block6 地址集合及配套保护集合。两种后端只选一种。
 
 规则覆盖指向本机的主动入站流量，使用连接跟踪方向区分应答。手动封禁和代理访客不会自动加入内核集合。退出同步进程不会清除已安装的规则。运行前应准备独立的本机管理通道。
+
+## robots.txt
+
+在 `http` 中设置全局默认值，各个 `server` 只需指定要覆盖的选项。例如，普通站点继承全站禁抓和诱饵设置，Gitea 站点使用标准检测并自行提供抓取规则。
+
+```nginx
+http {
+    honeypot strong;
+    honeypot_robots both;
+
+    server {
+        server_name www.example.org;
+    }
+
+    server {
+        server_name git.example.org;
+        honeypot standard;
+        honeypot_robots off;
+    }
+}
+```
+
+各指令独立继承。设置 `honeypot_robots_source off;` 可取消继承的源文件，继续使用自动生成的规则。站点自行配置 `honeypot_exclude`、`honeypot_direct` 或 `honeypot_trusted_proxy` 时，会替换对应的全局列表。所有站点仍共用 `http` 中配置的封禁表。
+
+已有站点只需添加一行 `honeypot_robots both;`，无需创建或读取实际文件。模块直接返回以下内容。
+
+```text
+User-agent: *
+Disallow: /
+Disallow: /.git
+Disallow: /.htaccess
+Disallow: /phpinfo.php
+Disallow: /php.ini
+Disallow: /wp-config.php.bak
+Disallow: /.svn/entries
+Disallow: /.hg/requires
+Disallow: /.env.local
+Disallow: /.env.production
+Disallow: /.aws/credentials
+Disallow: /.docker/config.json
+Disallow: /.idea/workspace.xml
+Disallow: /backup.sql
+Disallow: /dump.sql
+Disallow: /backup.zip
+Disallow: /config.php.bak
+Disallow: /.htpasswd
+Disallow: /docker-compose.yml
+```
+
+模式可在 `http` 或 `server` 中配置。启用后，模块直接响应根路径 `/robots.txt` 的 GET 和 HEAD 请求。读取规则本身不会触发封禁。
+
+| 模式 | 返回的规则 | 新增诱饵 |
+| --- | --- | --- |
+| `off`（默认） | 由站点自行处理 | 无 |
+| `bait` | 只列出 18 条诱饵规则 | 有 |
+| `disallow` | 禁止所有爬虫抓取全站 | 无 |
+| `both` | 禁止抓取全站，同时列出 18 条诱饵规则 | 有 |
+
+保留已有静态规则时，指定公开的 UTF-8 文本文件。模块在加载配置时读取该文件，在末尾另起一组 `User-agent: *` 并追加诱饵规则。文件变更后需重新加载 Nginx。文件大小上限为 499 KiB。省略文件路径时直接生成规则。
+
+```nginx
+honeypot standard;
+honeypot_robots bait;
+honeypot_robots_source /srv/www/public/robots.txt;
+```
+
+要禁止全站抓取并列出诱饵，使用 `honeypot_robots both;`。全站模式忽略源文件，避免其中的放行规则影响结果。模块不会修改磁盘文件，也不会合并上游动态响应。
+
+模块精确匹配上述诱饵路径，并匹配 `/.git/` 下的所有路径。命中时，`observe` 仅记录，`standard` 及以上级别执行全局封禁。`honeypot off` 时仍可输出规则，站点不会新增封禁。若站点公开提供某个资源，可用 `honeypot_exclude /phpinfo.php;` 这样的前缀规则同时排除展示和检测。
+
+根据 [Google 的说明](https://developers.google.com/search/docs/crawling-indexing/robots/intro)，禁止抓取后，搜索引擎仍可能收录其他页面引用的网址。若要禁止收录，应让爬虫能够访问页面并读取 `X-Robots-Tag: noindex`。
 
 ## 性能边界
 
