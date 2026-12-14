@@ -63,3 +63,9 @@ WSL2 上使用 Nginx 1.28.0 运行 `python3 modules/honeypot/tests/robots.py NGI
 ## 2026-12-15 直连客户端压缩能力检查
 
 `tests/require_encoding.py` 在 WSL2 中通过。测试覆盖两档编码要求、默认关闭、虚拟主机覆盖、重复请求头、权重和通配符、GET、HEAD、POST、无共享表时的处理，以及 HoneyPot 与 RealIP 识别的代理请求。直连请求未满足压缩要求时返回 406，即使请求路径符合封禁规则也不新增记录。
+
+PROXY protocol 监听测试和 MoeNet 联合测试均通过。非可信连接缺少压缩声明时返回 406，连接对端和声明的访客地址均未被封禁。MoeNet 密钥验证通过后，无论是否携带访客地址都可跳过压缩检查。同一长连接上的后续请求须重新验证。
+
+## 2026-12-15 主动防御豁免范围
+
+非可信来源的 PROXY protocol 不再豁免主动防御和 IP 检测：按实际 TCP 对端执行检测，命中后返回主动防御响应并封禁实际对端。主动防御响应仅对以下情况豁免：HoneyPot 识别为反向代理、RealIP 已接管客户端地址、MoeNet Key 验证通过（即使未提供访客 IP）。

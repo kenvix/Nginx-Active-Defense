@@ -1,5 +1,6 @@
 import http.client
 import os
+import secrets
 import signal
 import subprocess as sp
 import sys
@@ -19,8 +20,9 @@ nginx_source = Path(sys.argv[1]).resolve()
 obj = nginx_source / "objs"
 nginx = obj / "nginx"
 module = obj / "ngx_http_honeypot_module.so"
+moenet_module = obj / "ngx_http_moenet_module.so"
 ctl = obj / "honeypotctl"
-for artifact in (nginx, module, ctl):
+for artifact in (nginx, module, moenet_module, ctl):
     if not artifact.is_file():
         raise SystemExit(f"missing build artifact: {artifact}")
 
@@ -43,6 +45,38 @@ def request(port, host, path="/ordinary", method="GET", headers=(), body=None):
         return response.status, response_headers, response.read()
     finally:
         conn.close()
+
+
+def keepalive_request(conn, host, headers=()):
+    conn.putrequest("GET", "/ordinary", skip_host=True, skip_accept_encoding=True)
+    conn.putheader("Host", host)
+    for name, value in headers:
+        conn.putheader(name, value)
+    conn.endheaders()
+    response = conn.getresponse()
+    response_headers = {}
+    for name, value in response.getheaders():
+        response_headers.setdefault(name.lower(), []).append(value)
+    return response.status, response_headers, response.read()
+
+
+def proxy_protocol_request(port, host, source_ip, path="/ordinary", headers=()):
+    lines = [
+        f"PROXY TCP4 {source_ip} 127.0.0.1 54321 {port}\r\n",
+        f"GET {path} HTTP/1.1\r\n",
+        f"Host: {host}\r\n",
+    ]
+    lines.extend(f"{name}: {value}\r\n" for name, value in headers)
+    lines.extend(("Connection: close\r\n", "\r\n"))
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+        sock.settimeout(4)
+        sock.sendall("".join(lines).encode())
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        response_headers = {}
+        for name, value in response.getheaders():
+            response_headers.setdefault(name.lower(), []).append(value)
+        return response.status, response_headers, response.read()
 
 
 def assert_406(result, method="GET"):
@@ -109,10 +143,13 @@ def stop_nginx(proc):
     proc.communicate(timeout=5)
 
 
-def server_block(port, name, directives=""):
+def server_block(port, name, directives="", proxy_protocol=False):
+    listen = f"127.0.0.1:{port}"
+    if proxy_protocol:
+        listen += " proxy_protocol"
     return f"""
     server {{
-        listen 127.0.0.1:{port};
+        listen {listen};
         server_name {name};
         {directives}
         include {root / 'ordinary-location.conf'};
@@ -139,6 +176,7 @@ if os.getuid() == 0:
 )
 
 port = free_port()
+proxy_protocol_port = free_port()
 proxy_zero = """
         set_real_ip_from 127.0.0.1/32;
         real_ip_header X-Forwarded-For;
@@ -151,6 +189,10 @@ realip = """
 untrusted_realip = """
         set_real_ip_from 127.0.0.2/32;
         real_ip_header X-Forwarded-For;
+"""
+proxy_protocol_realip = """
+        set_real_ip_from 127.0.0.1/32;
+        real_ip_header proxy_protocol;
 """
 config = f"""
 load_module {module};
@@ -172,6 +214,10 @@ http {{
     {server_block(port, 'realip-proxy-zero', proxy_zero)}
     {server_block(port, 'untrusted-realip', untrusted_realip)}
     {server_block(port, 'extreme', 'honeypot extreme;')}
+    {server_block(proxy_protocol_port, 'proxy-protocol-direct', 'honeypot extreme;', True)}
+    {server_block(proxy_protocol_port, 'proxy-protocol-realip', proxy_protocol_realip, True)}
+    {server_block(proxy_protocol_port, 'proxy-protocol-trusted',
+                  'honeypot_trusted_proxy 127.0.0.1/32;', True)}
 }}
 """
 (root / "nginx.conf").write_text(config)
@@ -231,6 +277,24 @@ try:
 
     assert_406(request(port, "extreme", "/probe.php", headers=[]))
     check_ip("127.0.0.1", "0")
+
+    assert_406(proxy_protocol_request(
+        proxy_protocol_port, "proxy-protocol-direct", "192.0.2.50"
+    ))
+    check_ip("127.0.0.1", "0")
+    check_ip("192.0.2.50", "0")
+    assert_ordinary(proxy_protocol_request(
+        proxy_protocol_port,
+        "proxy-protocol-direct",
+        "192.0.2.51",
+        headers=[("Accept-Encoding", "gzip")],
+    ))
+    assert_ordinary(proxy_protocol_request(
+        proxy_protocol_port, "proxy-protocol-realip", "192.0.2.52"
+    ))
+    assert_ordinary(proxy_protocol_request(
+        proxy_protocol_port, "proxy-protocol-trusted", "192.0.2.53"
+    ))
 finally:
     stop_nginx(proc)
 
@@ -273,4 +337,79 @@ try:
 finally:
     stop_nginx(no_table_proc)
 
-print("PASS require_encoding negotiation, inheritance, proxy exemptions, and no-table handling")
+moenet_root = Path(tempfile.mkdtemp(prefix="hp-require-encoding-moenet-"))
+if os.getuid() == 0:
+    os.chown(moenet_root, nobody, -1)
+os.environ.update(HP_TABLE=str(moenet_root / "table"),
+                  HP_DB=str(moenet_root / "db"), HP_CAP="32")
+sp.run([ctl, "init"], check=True)
+if os.getuid() == 0:
+    os.chown(moenet_root / "table", nobody, -1)
+(moenet_root / "logs").mkdir()
+moenet_port = free_port()
+(moenet_root / "ordinary-location.conf").write_text(
+    'location = /ordinary {\n'
+    '    default_type text/plain;\n'
+    '    return 200 "ordinary response\\n";\n'
+    '}\n'
+)
+test_key = secrets.token_hex(32)
+moenet_config = f"""
+load_module {moenet_module};
+load_module {module};
+worker_processes 1;
+daemon off;
+error_log stderr crit;
+
+events {{}}
+http {{
+    access_log off;
+    moenet on;
+    moenet_key "{test_key}";
+    honeypot_table {moenet_root / 'table'};
+    honeypot_require_encoding gzip_or_zstd_or_br;
+    server {{
+        listen 127.0.0.1:{moenet_port};
+        server_name moenet-combined;
+        honeypot extreme;
+        include {moenet_root / 'ordinary-location.conf'};
+    }}
+}}
+"""
+(moenet_root / "nginx.conf").write_text(moenet_config)
+moenet_proc = start_nginx(
+    moenet_root, moenet_port, "moenet-combined", [("Accept-Encoding", "gzip")]
+)
+try:
+    conn = http.client.HTTPConnection("127.0.0.1", moenet_port, timeout=4)
+    try:
+        assert_ordinary(keepalive_request(
+            conn, "moenet-combined", [("MoeNet-Gateway-Token", test_key)]
+        ))
+        assert_406(keepalive_request(conn, "moenet-combined"))
+        assert_ordinary(keepalive_request(
+            conn,
+            "moenet-combined",
+            [
+                ("MoeNet-Gateway-Token", test_key),
+                ("MoeNet-Gateway-Real-Guest-IP", "192.0.2.60"),
+            ],
+        ))
+        assert_406(keepalive_request(conn, "moenet-combined"))
+    finally:
+        conn.close()
+
+    assert_406(request(moenet_port, "moenet-combined", headers=[
+        ("MoeNet-Gateway-Real-Guest-IP", "192.0.2.61")
+    ]))
+    wrong_key = request(moenet_port, "moenet-combined", headers=[
+        ("MoeNet-Gateway-Token", "invalid-test-key")
+    ])
+    assert wrong_key[0] == 403, (wrong_key[0], wrong_key[1], wrong_key[2])
+    assert_406(request(moenet_port, "moenet-combined"))
+    check_ip("127.0.0.1", "0")
+finally:
+    stop_nginx(moenet_proc)
+
+print("PASS require_encoding negotiation, PROXY protocol, MoeNet authentication, "
+      "proxy exemptions, and no-table handling")

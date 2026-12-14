@@ -17,6 +17,9 @@ ctl('ban','192.0.2.98')
 with socket.socket() as sock:
     sock.bind(('127.0.0.1',0))
     port=sock.getsockname()[1]
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    proxy_protocol_port=sock.getsockname()[1]
 
 class EchoHandler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -228,6 +231,10 @@ http {{
  ssi on;
  map $remote_addr $is_proxy {{ default 0; 127.0.0.1 1; }}
  server {{ {listen} server_name shield; honeypot extreme; }}
+ server {{ listen 127.0.0.1:{proxy_protocol_port} proxy_protocol; server_name shieldpp; honeypot extreme; }}
+ server {{ {listen} server_name shieldreal; honeypot extreme;
+  set_real_ip_from 127.0.0.1; real_ip_header X-Test-IP;
+ }}
  server {{ {listen} server_name shieldcdn; honeypot extreme;
   honeypot_trusted_proxy 127.0.0.1/32;
   honeypot_proxy $is_proxy; honeypot_client_ip $http_x_test_ip;
@@ -252,7 +259,7 @@ def assert_active_defense(result,encoding='gzip',size=3*1024*1024):
     assert headers.get('content-type','').startswith('text/html'),headers
     assert 'no-store' in headers.get('cache-control',''),headers
     assert int(headers['content-length'])==len(body),(headers.get('content-length'),len(body))
-    assert decompress_active_defense(encoding,body)==b'\0'*size
+    assert decompress_active_defense(encoding,body)==b'\xff'*size
 def assert_active_defense_closes(host,path,source):
     with socket.create_connection(('127.0.0.1',port),timeout=4,source_address=(source,0)) as s:
         s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n'.encode())
@@ -275,8 +282,16 @@ def assert_active_defense_closes(host,path,source):
             chunk=s.recv(65536)
             assert chunk,'short response'
             data+=chunk
-        assert gzip.decompress(data)==b'\0'*(3*1024*1024)
+        assert gzip.decompress(data)==b'\xff'*(3*1024*1024)
         assert s.recv(1)==b''
+def proxy_protocol_active_defense(host,claimed_ip,source):
+    with socket.create_connection(('127.0.0.1',proxy_protocol_port),timeout=4,source_address=(source,0)) as s:
+        s.settimeout(4)
+        s.sendall(f'PROXY TCP4 {claimed_ip} 127.0.0.1 54321 {proxy_protocol_port}\r\nGET /probe.php HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
+        response=http.client.HTTPResponse(s)
+        response.begin()
+        headers={k.lower():v for k,v in response.getheaders()}
+        return response.status,headers,response.read()
 
 defense_proc=sp.Popen([obj/'nginx','-p',str(defense_root),'-c','nginx.conf'])
 try:
@@ -285,6 +300,13 @@ try:
             if exchange('shield','/index.html',source='127.0.0.9')[0]==200:break
         except ConnectionRefusedError:time.sleep(.02)
     else:raise RuntimeError('defense nginx startup')
+    assert_active_defense(proxy_protocol_active_defense('shieldpp','198.51.100.55','127.0.0.5'))
+    assert ctl('check','127.0.0.5')=='9'
+    assert ctl('check','198.51.100.55')=='0'
+    status,headers,body=exchange('shieldreal','/probe.php','198.51.100.56')
+    assert status==403 and body==b'',(status,headers,body)
+    assert 'content-encoding' not in headers,headers
+    assert ctl('check','198.51.100.56')=='1'
     assert_active_defense(exchange('shield','/probe.php','198.51.100.11',source='127.0.0.2'))
     assert ctl('check','127.0.0.2')=='9'
     assert ctl('check','198.51.100.11')=='0'

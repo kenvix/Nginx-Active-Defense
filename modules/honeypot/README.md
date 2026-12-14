@@ -18,7 +18,13 @@ Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有�
 
 编码名称不区分大小写。权重为零的编码不可用，通配符 `*` 只匹配未单独列出的编码。例如，`gzip, br;q=0, zstd;q=0` 只满足第一档要求。
 
-HoneyPot 识别出反向代理、RealIP 已接管客户端地址或连接使用 PROXY protocol 时，模块跳过压缩能力检查。仅发送未经信任的 `X-Forwarded-For` 不会获得豁免。若代理变量在 rewrite 阶段赋值，请同时设置 `honeypot_after_rewrite on;`，并注意提前执行的 `return` 会结束请求。
+以下任一条件成立时，HoneyPot 跳过压缩能力检查，其他防护规则照常执行。
+
+- HoneyPot 识别出反向代理。
+- RealIP 已接管客户端地址。
+- MoeNet 已验证 `MoeNet-Gateway-Token`，即使请求没有携带访客 IP。
+
+仅使用 PROXY protocol 或发送未经信任的 `X-Forwarded-For` 不会获得豁免。若代理变量在 rewrite 阶段赋值，请同时设置 `honeypot_after_rewrite on;`，并注意提前执行的 `return` 会结束请求。
 
 ## 编译
 
@@ -79,7 +85,7 @@ http {
 
 `honeypot_headers off;` 关闭技术标识。可选的 `honeypot_profile` 包括 thinkphp、php、laravel、wordpress 和 none。默认在启用防护的站点发送 ThinkPHP 标识。
 
-`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、`Cache-Control: no-store`、按 `Accept-Encoding` 选择 `Content-Encoding: gzip`、`zstd` 或 `br` 的高压缩比响应，解压后默认得到 4 GiB 零字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时按 `http {}` 构建一次并由所有启用站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压预算增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。
+`honeypot_response active_defense;` 启用主动防御（Active Defense），默认值 `default` 保持现有拒绝行为：直连关闭连接，代理返回禁止缓存的 403。启用主动防御后，直连请求只要会因检测命中或已有封禁被拒绝，就改为返回状态 200、`Cache-Control: no-store`、按 `Accept-Encoding` 选择 `Content-Encoding: gzip`、`zstd` 或 `br` 的高压缩比响应，解压后默认得到 4 GiB 全 `0xFF` 字节，用于占用攻击者的网络与解压资源。它不改变检测规则、封禁写入、协议错误处理和 `.env` 在 standard 级别下的明文诱饵。压缩模板在配置初始化时按 `http {}` 构建一次并由所有启用站点共享，只有存在启用站点时才构建；模板占用固定的小块内存，不随配置的解压预算增长，每个请求只组装指向只读模板的输出链，不复制或重新压缩载荷。
 
 `Accept-Encoding` 中质量值最高的已启用方法优先；质量值相同时按 `br`、`zstd`、`gzip` 的压缩倍率优先。请求没有可接受的已启用方法时，依次回退到 `gzip`、`zstd`、`br` 中第一个已启用的方法。
 
@@ -92,7 +98,7 @@ http {
 
 各方法均使用其格式允许的最高膨胀倍率构造：gzip 使用 9 级可重复 deflate 块；zstd 使用 128 KiB RLE 块，压缩后每块仅 4 字节；br 使用质量 11、24 位窗口的 16 MiB 元块模板，1 至 15 MiB 使用精确小模板，16 MiB 及以上按 16 MiB 向下取整（例如 `20010m` 实际解压 `20000m`）。`zstd` 和 `br` 显著减小同等解压预算下的出站和模板开销。
 
-代理/CDN 识别沿用现有的可信代理配置（`honeypot_trusted_proxy`、`honeypot_proxy`、`honeypot_client_ip` 和 RealIP 等）。只要请求进入代理分支，就不受主动防御影响，仍收到原有的空 403 和 `no-store`，不会把高压缩比响应发给 CDN 边缘或写入共享缓存。未配置可信代理的直连站点会忽略任何转发头。主动防御会增加拒绝路径的出站流量，启用前应结合部署环境评估该开销。
+代理/CDN 识别沿用现有的可信代理配置（`honeypot_trusted_proxy`、`honeypot_proxy`、`honeypot_client_ip` 和 RealIP 等）。只要请求进入代理分支，就不受主动防御影响，仍收到原有的空 403 和 `no-store`，不会把高压缩比响应发给 CDN 边缘或写入共享缓存。仅以下情况可豁免主动防御响应：HoneyPot 识别为反向代理、RealIP 已接管客户端地址、MoeNet Key 验证通过（无需提供访客 IP）。仅使用 PROXY protocol 而未满足上述条件时不会豁免主动防御，仍按实际 TCP 对端执行检测和封禁。未配置可信代理的直连站点会忽略任何转发头。主动防御会增加拒绝路径的出站流量，启用前应结合部署环境评估该开销。
 
 HTTP/1.x 的主动防御响应直接构造并发送响应头与响应体，绕过全部 Nginx 响应头/响应体过滤器，不执行 `add_header`、`add_trailer`、`gzip`、`gunzip`、`ssi` 或 `sub_filter` 等后处理，条件请求头也不会把响应改成 304 或 412。HTTP/2 与 HTTP/3 需要由 Nginx 的协议过滤器完成分帧：HTTP/2 响应体直接写入连接的发送链；HTTP/3 在生成响应头后清除内置内容转换过滤器的请求上下文，再交给 HTTP/3 分帧过滤器。HTTP/2 与 HTTP/3 的响应体不会经过内置内容转换过滤器。响应禁用 keep-alive：HTTP/1.x 返回 `Connection: close`，输出完毕后关闭连接。
 

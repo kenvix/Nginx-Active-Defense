@@ -8,6 +8,8 @@
 
 ## 请求处理
 
+同时启用 HoneyPot 时，通过密钥验证的请求可跳过 `honeypot_require_encoding` 检查，并豁免主动防御响应，无需提供访客 IP。验证结果仅对当前请求有效。升级时需同时更新两个模块。
+
 - 任意客户端均可通过 MoeNet-Site-Domain 选择当前监听地址上的站点。该字段只接受不含端口的主机名。未匹配返回 421。缺少该字段时沿用原站点。HTTP 协议检查和 TLS 握手先于选站。
 - MoeNet-Gateway-Token 非空且错误时返回 403。密钥正确且 MoeNet-Gateway-Real-Guest-IP 有值时直接采用该 IPv4 或 IPv6 地址，非法地址返回 400。任一字段为空或缺失时沿用 realip 配置。重复的域名、密钥或 IP 字段返回 400。
 - 仅在密钥正确时保留 MoeNet-Gateway-Real-Guest- 前缀下除 IP 外的所有字段，包括 Country、Province 和 City。其余 MoeNet 请求头均移除。使用 [proxy.conf](examples/proxy.conf) 向后端传递标准请求头。

@@ -268,6 +268,9 @@ static ngx_int_t process(ngx_http_request_t *r) {
     if (rc != NGX_OK)
       return rc;
   }
+  /* Only authenticated requests carry this marker, even without a guest IP. */
+  if (ok)
+    ngx_http_set_ctx(r, &ngx_http_moenet_module, ngx_http_moenet_module);
   if (ok && ip && ip->value.len)
     return address(r, ip->value);
   return NGX_DECLINED;
