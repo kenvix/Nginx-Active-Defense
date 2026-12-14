@@ -81,39 +81,16 @@ static char *trust(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
 }
 static char *defense_size(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
   cfg *c = data;
-  ngx_str_t *v = cf->args->elts, s = v[1];
-  size_t scale = 1, n;
-  ssize_t k;
+  ngx_str_t *v = cf->args->elts;
+  ssize_t n;
   if (c->defense_size != NGX_CONF_UNSET_SIZE)
     return "is duplicate";
-  /* ngx_parse_size() has no gigabyte suffix; strip our own and scale after. */
-  if (s.len) {
-    switch (s.data[s.len - 1]) {
-    case 'k':
-    case 'K':
-      scale = 1024;
-      break;
-    case 'm':
-    case 'M':
-      scale = 1024 * 1024;
-      break;
-    case 'g':
-    case 'G':
-      scale = (size_t)1024 * 1024 * 1024;
-      break;
-    }
-    if (scale != 1)
-      s.len--;
-  }
-  k = ngx_parse_size(&s);
-  if (k == NGX_ERROR || (size_t)k > HP_DEFENSE_MAX / scale)
+  n = ngx_parse_size(&v[1]);
+  if (n == NGX_ERROR || n < (ssize_t)HP_DEFENSE_MIN ||
+      n > (ssize_t)HP_DEFENSE_MAX || n % (ssize_t)HP_DEFENSE_UNIT)
     return "invalid active defense size, expected a multiple of 1m between "
-           "1m and 64g, with an optional k, m or g suffix";
-  n = (size_t)k * scale;
-  if (n < HP_DEFENSE_MIN || n % HP_DEFENSE_UNIT)
-    return "invalid active defense size, expected a multiple of 1m between "
-           "1m and 64g, with an optional k, m or g suffix";
-  c->defense_size = n;
+           "1m and 64g";
+  c->defense_size = (size_t)n;
   return NGX_CONF_OK;
 }
 #define OPT(n, h, m, p)                                                        \
