@@ -314,4 +314,76 @@ http {{
 }}
 """)
     assert sp.run([obj/'nginx','-p',str(defense_root),'-c',name,'-t'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode!=0,directive
+
+unban_root=Path(tempfile.mkdtemp(prefix='hp-unban-all-'))
+if os.getuid()==0:
+    os.chown(unban_root,pwd.getpwnam('nobody').pw_uid,-1)
+os.environ.update(HP_TABLE=str(unban_root/'table'),HP_DB=str(unban_root/'db'),HP_CAP='512')
+ctl('init')
+if os.getuid()==0:os.chown(unban_root/'table',pwd.getpwnam('nobody').pw_uid,-1)
+manual_ip='192.0.2.250'
+white_ip='192.0.2.251'
+ctl('ban',manual_ip)
+ctl('allow',white_ip)
+auto_ips=[str(ipaddress.IPv4Address(0xc6120001+i)) for i in range(512)]
+def unban_entries():
+    entries={}
+    for line in ctl('list').splitlines():
+        addr,fields=line.split(' flags=',1)
+        entries[addr]=int(fields.split()[0])
+    return entries
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    port=sock.getsockname()[1]
+listen=f'listen 127.0.0.1:{port};'
+(unban_root/'logs').mkdir()
+(unban_root/'index.html').write_text('normal')
+(unban_root/'nginx.conf').write_text(f"""
+load_module {obj}/ngx_http_honeypot_module.so;
+worker_processes 1;
+daemon off;
+error_log stderr crit;
+
+events {{}}
+http {{
+ access_log off;
+ honeypot_table {unban_root}/table;
+ root {unban_root};
+ map $remote_addr $is_proxy {{ default 0; 127.0.0.1 1; }}
+ server {{ {listen} server_name unban; honeypot extreme;
+  honeypot_trusted_proxy 127.0.0.1/32;
+  honeypot_proxy $is_proxy; honeypot_client_ip $http_x_test_ip;
+ }}
+}}
+""")
+unban_proc=sp.Popen([obj/'nginx','-p',str(unban_root),'-c','nginx.conf'])
+try:
+    for _ in range(100):
+        try:
+            if req('unban','/index.html')==200:break
+        except ConnectionRefusedError:time.sleep(.02)
+    else:raise RuntimeError('unban-all nginx startup')
+    for addr in auto_ips:
+        status=req('unban','/test.PHP/a',addr)
+        assert status==403,(addr,status)
+    assert ctl('status').startswith('automatic=512 capacity=512 '),ctl('status')
+    before=unban_entries()
+    assert len(before)==514,len(before)
+    assert all(before.get(addr)==1 for addr in auto_ips)
+    assert before.get(manual_ip)==2,before.get(manual_ip)
+    assert before.get(white_ip)==4,before.get(white_ip)
+    assert ctl('unban-all')=='removed=513'
+    assert ctl('status').startswith('automatic=0 capacity=512 '),ctl('status')
+    assert unban_entries()=={white_ip:4}
+    assert ctl('unban-all')=='removed=0'
+    assert unban_entries()=={white_ip:4}
+    assert ctl('check',auto_ips[0])=='0'
+    assert ctl('check',manual_ip)=='0'
+    assert ctl('check',white_ip)=='4'
+    assert req('unban','/test.PHP/a',auto_ips[0])==403
+    after=unban_entries()
+    assert after=={white_ip:4,auto_ips[0]:1},after
+finally:
+    if unban_proc.poll() is None:unban_proc.send_signal(signal.SIGQUIT)
+    unban_proc.wait(timeout=5)
 print('PASS',ctl('status'))

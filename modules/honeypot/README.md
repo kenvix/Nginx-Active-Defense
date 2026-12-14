@@ -110,7 +110,10 @@ honeypotctl check 192.0.2.10
 honeypotctl ban 192.0.2.10 3600
 honeypotctl allow 192.0.2.11
 honeypotctl unban 192.0.2.10
+honeypotctl unban-all
 ```
+
+`honeypotctl unban-all` 分批解除当前实例的自动和手动封禁，保留白名单，输出移除的记录数。扫描期间仍可新增封禁。使用 Compose 部署时，在对应目录执行 `docker compose exec -T honeypotd honeypotctl unban-all`。
 
 `backup` 使用 SQLite 在线备份接口，目标必须是尚不存在的文件。只备份已提交的数据。`serve` 独占数据库写入权，接收到 SIGTERM 时再次提交待保存的变更。
 

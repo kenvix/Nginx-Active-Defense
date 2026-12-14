@@ -212,6 +212,27 @@ static void drop(table *t, unsigned i) {
     t->free_head = i - 1;
   }
 }
+unsigned unban_all(table *t) {
+  unsigned removed = 0, end = t->cap + 4097;
+  /* Bound writer lock time even when the automatic table is full. */
+  for (unsigned first = 1; first < end; first += 256) {
+    lock_table(t);
+    unsigned before = removed;
+    for (unsigned i = first; i < first + 256 && i < end; i++) {
+      unsigned flags = t->rows[i].flags;
+      if (!(flags & (AUTO | MANUAL)) || (flags & WHITE))
+        continue;
+      if (removed == before)
+        t->seq++;
+      drop(t, i);
+      removed++;
+    }
+    if (removed != before)
+      t->seq++;
+    pthread_mutex_unlock(&t->lock);
+  }
+  return removed;
+}
 static unsigned oldest(table *t, unsigned now) {
   rank_t *q = ranks(t);
   rank_t *expires = q + t->cap + 1;

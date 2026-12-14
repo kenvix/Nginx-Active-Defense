@@ -186,6 +186,10 @@ int control(const char *path, const char *command, const char *value,
            x->changes);
     return 0;
   }
+  if (!strcmp(command, "unban-all")) {
+    printf("removed=%u\n", unban_all(x));
+    return 0;
+  }
   if (!strcmp(command, "list")) {
     for (unsigned i = 1; i <= x->cap + 4096; i++) {
       item *r = x->rows + i;

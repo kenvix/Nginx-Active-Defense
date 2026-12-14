@@ -58,6 +58,10 @@ fn main() {
             thread::sleep(Duration::from_millis(100));
         }
     }
+    if cmd == "unban-all" && args.len() != 2 {
+        eprintln!("usage: honeypotctl unban-all");
+        std::process::exit(1);
+    }
     let val = CString::new(args.get(2).map(String::as_str).unwrap_or("")).unwrap();
     let sec = args
         .get(3)
@@ -66,7 +70,7 @@ fn main() {
     let c = CString::new(cmd).unwrap();
     let rc = unsafe { control(path.as_ptr(), c.as_ptr(), val.as_ptr(), sec) };
     if rc != 0 {
-        eprintln!("usage: honeypotctl status|list|check|allow|ban|unban [IP] [seconds]");
+        eprintln!("usage: honeypotctl status|list|check|allow|ban|unban|unban-all [IP] [seconds]");
         std::process::exit(1)
     }
 }

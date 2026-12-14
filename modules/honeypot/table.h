@@ -25,3 +25,4 @@ table *attach_table(const char *, unsigned);
 unsigned lookup(table *, ip, unsigned, int);
 int change(table *, ip, unsigned, unsigned, unsigned);
 void prepare(table *, unsigned);
+unsigned unban_all(table *);
