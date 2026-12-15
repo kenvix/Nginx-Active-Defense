@@ -36,7 +36,8 @@ def request(port, host, path="/ordinary", method="GET", headers=(), body=None):
             conn.putheader(name, value)
         if body is not None:
             conn.putheader("Content-Length", str(len(body)))
-        conn.putheader("Connection", "close")
+        if not any(name.lower() == "connection" for name, _ in headers):
+            conn.putheader("Connection", "close")
         conn.endheaders(body)
         response = conn.getresponse()
         response_headers = {}
@@ -82,13 +83,17 @@ def proxy_protocol_request(port, host, source_ip, path="/ordinary", headers=()):
 def assert_406(result, method="GET"):
     status, headers, body = result
     assert status == 406, (status, headers, body)
+    assert any("text/html" in value.lower() for value in headers.get("content-type", [])), headers
     vary = ",".join(headers.get("vary", []))
     assert any(value.strip().lower() == "accept-encoding" for value in vary.split(",")), headers
     assert any("no-store" in value.lower() for value in headers.get("cache-control", [])), headers
     if method == "HEAD":
         assert body == b"", body
     else:
-        assert body == b"406 Not Acceptable\n", body
+        page = body.decode("utf-8")
+        for text in ("406", "请更新浏览器", "Please update your browser", "Retry",
+                     "Zstandard", "Brotli"):
+            assert text in page, (text, page)
 
 
 def assert_ordinary(result, method="GET"):
@@ -232,6 +237,44 @@ try:
                     headers=[("Accept-Encoding", "br")], body=body),
             method,
         )
+
+    for protocol in ("websocket", "h2c"):
+        assert_ordinary(request(port, "inherited", headers=[
+            ("Connection", "keep-alive, Upgrade"),
+            ("Upgrade", protocol),
+        ]))
+    assert_406(request(port, "inherited", headers=[("Upgrade", "websocket")]))
+    assert_406(request(port, "inherited", headers=[
+        ("Connection", "keep-alive, Upgrade")
+    ]))
+    assert_406(request(port, "inherited", headers=[
+        ("Connection", "notupgrade"),
+        ("Upgrade", "websocket"),
+    ]))
+    assert_406(request(port, "inherited", headers=[
+        ("Connection", "keep-alive, Upgrade"),
+        ("Upgrade", ""),
+    ]))
+
+    for accept in (
+        "application/json, text/event-stream",
+        "Text/Event-Stream",
+        "text/event-stream;q=0.5",
+        "text/event-stream;charset=utf-8",
+    ):
+        assert_ordinary(request(port, "inherited", headers=[("Accept", accept)]))
+    assert_ordinary(request(port, "inherited", headers=[
+        ("Accept", "application/json"),
+        ("Accept", "text/event-stream"),
+    ]))
+    for accept in (
+        "text/event-stream;q=0",
+        "*/*",
+        "text/*",
+        "text/event-streamx",
+        'application/json; profile="text/event-stream"',
+    ):
+        assert_406(request(port, "inherited", headers=[("Accept", accept)]))
 
     assert_406(request(port, "inherited", headers=[("Accept-Encoding", "")]))
     assert_406(request(port, "inherited", headers=[("Accept-Encoding", "identity")]))

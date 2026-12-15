@@ -15,6 +15,24 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     let path = CString::new(env::var("HP_TABLE").unwrap_or("/run/honeypot/table".into())).unwrap();
     let cmd = args.get(1).map(String::as_str).unwrap_or("status");
+    if matches!(cmd, "-h" | "--help" | "help") {
+        println!("honeypotctl 命令\n\
+  status [--raw]        查看封禁表概况（默认）\n\
+  list [--raw]          列出有效记录\n\
+  check IP              查询地址的标志值\n\
+  ban IP [秒数]         手动封禁\n\
+  allow IP [秒数]       加入白名单\n\
+  unban IP              移除指定记录\n\
+  unban-all             解除所有封禁，保留白名单\n\
+  backup 文件           备份数据库\n\
+  init / serve          初始化或运行保存服务");
+        return;
+    }
+    if matches!(cmd, "status" | "list")
+        && args.len() > 2 && (args.len() != 3 || args[2] != "--raw") {
+        eprintln!("用法：honeypotctl {} [--raw]", cmd);
+        std::process::exit(1);
+    }
     if cmd == "backup" {
         let file =
             CString::new(env::var("HP_DB").unwrap_or("/var/lib/honeypot/bans.db".into())).unwrap();

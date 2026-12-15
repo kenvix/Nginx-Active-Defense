@@ -174,6 +174,80 @@ fail:
   pending = 1;
   return -1;
 }
+static void format_time_utc(unsigned stamp, char out[20]) {
+  time_t seconds = stamp;
+  struct tm utc;
+  if (!gmtime_r(&seconds, &utc) ||
+      !strftime(out, 20, "%Y-%m-%d %H:%M:%S", &utc))
+    strcpy(out, "-");
+}
+
+static void show_status(table *x, unsigned now) {
+  unsigned manual = 0, white = 0;
+  for (unsigned i = x->cap + 1; i <= x->cap + 4096; i++) {
+    unsigned flags = x->rows[i].flags, until = x->rows[i].until;
+    if (until && until <= now)
+      continue;
+    manual += !!(flags & MANUAL);
+    white += !!(flags & WHITE);
+  }
+  unsigned used = x->used;
+  printf("自动封禁占用  %10u / %u  (%.4f%%)\n"
+         "手动封禁      %10u\n"
+         "白名单        %10u\n"
+         "变更次数      %10u\n",
+         used, x->cap, 100.0 * used / x->cap, manual, white, x->changes);
+}
+
+static void show_list(table *x, unsigned now, int raw) {
+  unsigned count = 0;
+  int width = 15;
+  if (!raw) {
+    for (unsigned i = 1; i <= x->cap + 4096; i++) {
+      item *r = x->rows + i;
+      if (!r->flags || (r->until && r->until <= now))
+        continue;
+      char addr[46];
+      printip((ip){r->a, r->b}, addr);
+      int len = (int)strlen(addr);
+      if (len > width)
+        width = len;
+      if (width >= 39)
+        break;
+    }
+    printf("时间均为 UTC  ·  可同步表示该记录符合宿主机防火墙的同步条件\n"
+           "IP 地址%*s  类型      可同步    到期时间             最近活动\n",
+           width - 7, "");
+  }
+  for (unsigned i = 1; i <= x->cap + 4096; i++) {
+    item *r = x->rows + i;
+    unsigned flags = r->flags;
+    if (!flags)
+      continue;
+    unsigned until = r->until, touched = r->time;
+    if (until && until <= now)
+      continue;
+    char addr[46], expires[20], activity[20];
+    printip((ip){r->a, r->b}, addr);
+    if (raw) {
+      printf("%s flags=%u expires=%u touched=%u\n", addr, flags, until, touched);
+      continue;
+    }
+    const char *type = flags & WHITE ? "白名单  " :
+                       flags & MANUAL ? "手动封禁" :
+                       flags & PROTO ? "协议封禁" : "自动封禁";
+    if (until)
+      format_time_utc(until, expires);
+    format_time_utc(touched, activity);
+    printf("%-*s  %s  %s        %s  %s\n", width, addr, type,
+           flags & HOST ? "是" : "否", until ? expires : "永久               ",
+           activity);
+    count++;
+  }
+  if (!raw)
+    printf("共 %u 条有效记录\n", count);
+}
+
 int control(const char *path, const char *command, const char *value,
             unsigned seconds) {
   table *x = attach_table(path, 0);
@@ -182,8 +256,11 @@ int control(const char *path, const char *command, const char *value,
   if (!x)
     return 2;
   if (!strcmp(command, "status")) {
-    printf("automatic=%u capacity=%u changes=%u\n", x->used, x->cap,
-           x->changes);
+    if (!strcmp(value, "--raw"))
+      printf("automatic=%u capacity=%u changes=%u\n", x->used, x->cap,
+             x->changes);
+    else
+      show_status(x, now);
     return 0;
   }
   if (!strcmp(command, "unban-all")) {
@@ -191,15 +268,7 @@ int control(const char *path, const char *command, const char *value,
     return 0;
   }
   if (!strcmp(command, "list")) {
-    for (unsigned i = 1; i <= x->cap + 4096; i++) {
-      item *r = x->rows + i;
-      if (!r->flags || (r->until && r->until <= now))
-        continue;
-      char s[46];
-      printip((ip){r->a, r->b}, s);
-      printf("%s flags=%u expires=%u touched=%u\n", s, r->flags, r->until,
-             r->time);
-    }
+    show_list(x, now, !strcmp(value, "--raw"));
     return 0;
   }
   if (inet_pton(AF_INET, value, (char *)&k + 12) == 1) {

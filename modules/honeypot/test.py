@@ -374,7 +374,7 @@ ctl('allow',white_ip)
 auto_ips=[str(ipaddress.IPv4Address(0xc6120001+i)) for i in range(512)]
 def unban_entries():
     entries={}
-    for line in ctl('list').splitlines():
+    for line in ctl('list','--raw').splitlines():
         addr,fields=line.split(' flags=',1)
         entries[addr]=int(fields.split()[0])
     return entries
@@ -412,14 +412,14 @@ try:
     for addr in auto_ips:
         status=req('unban','/test.PHP/a',addr)
         assert status==403,(addr,status)
-    assert ctl('status').startswith('automatic=512 capacity=512 '),ctl('status')
+    assert ctl('status','--raw').startswith('automatic=512 capacity=512 '),ctl('status','--raw')
     before=unban_entries()
     assert len(before)==514,len(before)
     assert all(before.get(addr)==1 for addr in auto_ips)
     assert before.get(manual_ip)==2,before.get(manual_ip)
     assert before.get(white_ip)==4,before.get(white_ip)
     assert ctl('unban-all')=='removed=513'
-    assert ctl('status').startswith('automatic=0 capacity=512 '),ctl('status')
+    assert ctl('status','--raw').startswith('automatic=0 capacity=512 '),ctl('status','--raw')
     assert unban_entries()=={white_ip:4}
     assert ctl('unban-all')=='removed=0'
     assert unban_entries()=={white_ip:4}

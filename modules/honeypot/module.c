@@ -1114,6 +1114,7 @@ static ngx_int_t decoy(ngx_http_request_t *r, cfg *c) {
   return NGX_DONE;
 }
 static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required);
+static int is_upgrade_request(ngx_http_request_t *r);
 static ngx_int_t encoding_error(ngx_http_request_t *r);
 static ngx_int_t inspect(ngx_http_request_t *r, int late) {
   cfg *c = CONF(r);
@@ -1171,7 +1172,7 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
         !(realip_module && ngx_http_get_module_ctx(r, (*realip_module))) &&
         !(moenet_module &&
           ngx_http_get_module_ctx(r, (*moenet_module)) == moenet_module) &&
-        !accepts_encoding(r, c->require_encoding))
+        !is_upgrade_request(r) && !accepts_encoding(r, c->require_encoding))
       return encoding_error(r);
   }
   if (!db || !(k.a | k.b))
@@ -1202,6 +1203,36 @@ static u_char *skip_ows(u_char *p, u_char *end) {
   return p;
 }
 
+static int is_upgrade_request(ngx_http_request_t *r) {
+  ngx_table_elt_t *upgrade = r->headers_in.upgrade;
+  if (!upgrade || !upgrade->hash || r->http_version != NGX_HTTP_VERSION_11)
+    return 0;
+  u_char *end = upgrade->value.data + upgrade->value.len;
+  if (skip_ows(upgrade->value.data, end) == end)
+    return 0;
+  for (ngx_list_part_t *part = &r->headers_in.headers.part; part;
+       part = part->next) {
+    ngx_table_elt_t *h = part->elts;
+    for (ngx_uint_t i = 0; i < part->nelts; i++) {
+      if (!h[i].hash || h[i].key.len != sizeof("Connection") - 1 ||
+          ngx_strncasecmp(h[i].key.data, (u_char *)"Connection", h[i].key.len))
+        continue;
+      u_char *p = h[i].value.data;
+      end = p + h[i].value.len;
+      while (p < end) {
+        u_char *comma = ngx_strlchr(p, end, ',');
+        u_char *last = comma ? comma : end;
+        p = skip_ows(p, last);
+        if (last - p >= 7 && !ngx_strncasecmp(p, (u_char *)"upgrade", 7) &&
+            skip_ows(p + 7, last) == last)
+          return 1;
+        p = comma ? comma + 1 : end;
+      }
+    }
+  }
+  return 0;
+}
+
 /* Accept only a positive HTTP qvalue with at most three fractional digits. */
 static int positive_weight(u_char *p, u_char *end) {
   if (p == end)
@@ -1227,13 +1258,58 @@ static int positive_weight(u_char *p, u_char *end) {
   return positive && skip_ows(p, end) == end;
 }
 
+/* Delimiters inside quoted media parameters belong to the parameter value. */
+static u_char *media_delimiter(u_char *p, u_char *end) {
+  int quoted = 0;
+  for (; p < end; p++) {
+    if (quoted && *p == '\\' && p + 1 < end)
+      p++;
+    else if (*p == '"')
+      quoted = !quoted;
+    else if (!quoted && (*p == ',' || *p == ';'))
+      break;
+  }
+  return p;
+}
+
+static int accepts_sse(ngx_str_t value) {
+  u_char *p = value.data, *end = p + value.len;
+  const size_t len = sizeof("text/event-stream") - 1;
+  while (p < end) {
+    p = skip_ows(p, end);
+    u_char *next = media_delimiter(p, end);
+    int sse = (size_t)(next - p) >= len &&
+              !ngx_strncasecmp(p, (u_char *)"text/event-stream", len) &&
+              skip_ows(p + len, next) == next;
+    while (next < end && *next == ';') {
+      u_char *param = next;
+      next = media_delimiter(param + 1, end);
+      u_char *name = skip_ows(param + 1, next);
+      if (sse && name < next && ngx_tolower(*name) == 'q' &&
+          (name + 1 == next || name[1] == '=' || name[1] == ' ' ||
+           name[1] == '\t'))
+        sse = positive_weight(param, next);
+    }
+    if (sse)
+      return 1;
+    p = next < end ? next + 1 : end;
+  }
+  return 0;
+}
+
 static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required) {
   ngx_uint_t seen = 0, accepted = 0;
   for (ngx_list_part_t *part = &r->headers_in.headers.part; part;
        part = part->next) {
     ngx_table_elt_t *h = part->elts;
     for (ngx_uint_t i = 0; i < part->nelts; i++) {
-      if (!h[i].hash || h[i].key.len != sizeof("Accept-Encoding") - 1 ||
+      if (!h[i].hash)
+        continue;
+      if (h[i].key.len == sizeof("Accept") - 1 &&
+          !ngx_strncasecmp(h[i].key.data, (u_char *)"Accept", h[i].key.len) &&
+          accepts_sse(h[i].value))
+        return 1;
+      if (h[i].key.len != sizeof("Accept-Encoding") - 1 ||
           ngx_strncasecmp(h[i].key.data, (u_char *)"Accept-Encoding",
                           h[i].key.len))
         continue;
@@ -1270,6 +1346,42 @@ static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required) {
   return (accepted & ACCEPT_ANY) && (required & ~seen);
 }
 
+#define ENCODING_PAGE(formats)                                                 \
+  "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"               \
+  "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"     \
+  "<title>406 · 请更新浏览器 / Update your browser</title><style>"              \
+  ":root{color-scheme:light dark;--bg:#f0f5fa;--card:white;--fg:#132941;"      \
+  "--muted:#476079;--accent:#075fb9;--tint:#e8f3ff;--line:#d5e2ee}"           \
+  "@media(prefers-color-scheme:dark){:root{--bg:#0c1520;--card:#152233;"     \
+  "--fg:#eef6ff;--muted:#b4c9dd;--accent:#8bc7ff;--tint:#203a54;"             \
+  "--line:#31465c}}*{box-sizing:border-box}body{margin:0;min-height:100vh;"    \
+  "display:grid;place-items:center;padding:20px;background:var(--bg);"        \
+  "color:var(--fg);font:16px/1.75 system-ui,sans-serif}"                      \
+  "main{width:min(100%,34rem);padding:clamp(22px,6vw,44px);"                  \
+  "background:var(--card);border:1px solid var(--line);border-radius:22px;"   \
+  "box-shadow:0 18px 60px #10223a0d}header{display:flex;align-items:center;" \
+  "gap:14px;color:var(--accent);font:600 14px monospace}"                     \
+  "svg{background:var(--tint);border-radius:14px;padding:11px}"                \
+  "h1{font-size:clamp(23px,5vw,30px);line-height:1.35;margin:24px 0 12px}"    \
+  "p{color:var(--muted);margin:0 0 16px}strong{color:var(--fg)}"               \
+  "a{display:inline-block;border-radius:10px;background:var(--accent);"       \
+  "color:var(--card);padding:9px 22px;text-decoration:none;font-weight:600}"  \
+  "h1 span,p span{display:block;font-size:16px;font-weight:400;margin-top:4px;" \
+  "color:var(--muted)}p{font-size:15px}strong{display:block;margin-top:6px}"   \
+  "</style><main><header><svg width=\"48\" height=\"48\" viewBox=\"0 0 24 24\""\
+  " fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\""                \
+  " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">" \
+  "<rect x=\"2\" y=\"3\" width=\"20\" height=\"18\" rx=\"3\"/>"              \
+  "<path d=\"M2 8h20M12 18v-7m-3 3 3-3 3 3\"/></svg>HTTP 406</header>"       \
+  "<h1>请更新浏览器<span lang=\"en\">Please update your browser</span></h1>" \
+  "<p>需支持以下任一压缩格式<span lang=\"en\">Support for one of these " \
+  "formats is required</span><strong>" formats "</strong></p>"                \
+  "<a href=\"\">重试 / <span lang=\"en\">Retry</span></a></main></html>"
+
+static ngx_str_t encoding_basic = ngx_string(ENCODING_PAGE("gzip · Zstandard · Brotli"));
+static ngx_str_t encoding_modern = ngx_string(ENCODING_PAGE("Zstandard · Brotli"));
+#undef ENCODING_PAGE
+
 static ngx_int_t encoding_error(ngx_http_request_t *r) {
   ngx_table_elt_t *h = ngx_list_push(&r->headers_out.headers);
   if (!h)
@@ -1286,9 +1398,10 @@ static ngx_int_t encoding_error(ngx_http_request_t *r) {
   ngx_str_set(&h->key, "Cache-Control");
   ngx_str_set(&h->value, "no-store");
   ngx_http_complex_value_t body;
-  ngx_str_t type = ngx_string("text/plain; charset=utf-8");
+  ngx_str_t type = ngx_string("text/html; charset=utf-8");
   ngx_memzero(&body, sizeof(body));
-  ngx_str_set(&body.value, "406 Not Acceptable\n");
+  cfg *c = CONF(r);
+  body.value = (c->require_encoding & ACCEPT_GZIP) ? encoding_basic : encoding_modern;
   ngx_int_t rc = ngx_http_send_response(r, 406, &type, &body);
   ngx_http_finalize_request(r, rc);
   return NGX_DONE;

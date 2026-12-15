@@ -6,6 +6,8 @@ Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有�
 
 ## 客户端压缩能力检查
 
+406 页面提供中英文浏览器升级提示，列出当前站点接受的压缩格式，并提供重试按钮。
+
 在 `http` 或 `server` 中设置 `honeypot_require_encoding`。虚拟主机默认继承全局设置，可单独修改或关闭。
 
 | 取值 | 客户端须接受的响应编码 |
@@ -23,6 +25,8 @@ Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有�
 - HoneyPot 识别出反向代理。
 - RealIP 已接管客户端地址。
 - MoeNet 已验证 `MoeNet-Gateway-Token`，即使请求没有携带访客 IP。
+- HTTP/1.1 请求包含非空的 `Upgrade` 头，且 `Connection` 列表包含 `upgrade`。WebSocket 握手适用此规则。
+- `Accept` 明确接受 `text/event-stream`（SSE）。权重为零或仅声明通配符时仍检查压缩能力。
 
 仅使用 PROXY protocol 或发送未经信任的 `X-Forwarded-For` 不会获得豁免。若代理变量在 rewrite 阶段赋值，请同时设置 `honeypot_after_rewrite on;`，并注意提前执行的 `return` 会结束请求。
 
@@ -134,6 +138,12 @@ honeypot_client_ip $http_x_real_ip;
 - 标志无法解释、可信来源与标志冲突或代理地址无效时，跳过该请求的 IP 检查，不封禁代理节点。此时已有封禁也无法按真实 IP 执行。代理入口应在转发前校验访客地址。
 
 ## 管理
+
+直接运行 `honeypotctl` 可查看状态，使用 `honeypotctl --help` 查看命令。自动封禁占用表示已使用的自动记录槽位和总容量。过期记录在回收前仍可能占用槽位。变更次数统计共享表的更新，包括记录的添加、刷新和移除。
+
+`list` 仅列出有效记录，时间均为 UTC。最近活动表示该记录上次更新时间。永久表示没有设置到期时间，自动封禁仍可在容量不足时被淘汰。可同步表示该地址符合宿主机防火墙的同步条件，实际同步还需启用防火墙服务。
+
+脚本读取原始字段时使用 `honeypotctl status --raw` 和 `honeypotctl list --raw`。`check` 继续返回数字标志。
 
 ```powershell
 honeypotctl status
