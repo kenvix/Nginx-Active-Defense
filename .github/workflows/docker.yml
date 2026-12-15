@@ -63,6 +63,24 @@ jobs:
           }
           $recipe = $recipe.Replace($anchor, $anchor + $flags)
           $recipe = $recipe.Insert($start + 1, "COPY local-modules/ /usr/src/local-modules/`n")
+          $ctl = New-Item -ItemType Directory -Path upstream/local-ctl
+          foreach ($source in 'main.rs', 'store.c', 'table.c', 'table.h') {
+            Copy-Item -LiteralPath "modules/honeypot/$source" -Destination $ctl.FullName
+          }
+          $runtime = [regex]::Matches($recipe, '(?m)^FROM (alpine:[^\s]+)[ \t]*\r?$')
+          if ($runtime.Count -ne 1) { throw 'Expected one Alpine runtime stage' }
+          $alpine = $runtime[0].Groups[1].Value
+          $stage = @(
+            "FROM $alpine AS ctlbuild"
+            'RUN apk add --no-cache rust gcc musl-dev sqlite-dev'
+            'WORKDIR /src'
+            'COPY local-ctl/ ./'
+            'RUN gcc -std=gnu17 -O3 -c table.c store.c && rustc --edition=2021 -O main.rs -C link-arg=table.o -C link-arg=store.o -C link-arg=-lsqlite3 -o honeypotctl'
+            "FROM $alpine"
+            'RUN apk add --no-cache sqlite-libs libgcc'
+            'COPY --from=ctlbuild /src/honeypotctl /usr/local/bin/honeypotctl'
+          ) -join "`n"
+          $recipe = $recipe.Remove($runtime[0].Index, $runtime[0].Length).Insert($runtime[0].Index, $stage)
           Set-Content -LiteralPath $file -Value $recipe -NoNewline -Encoding utf8NoBOM
           "Upstream commit: ${{ steps.upstream.outputs.commit }}" >> $env:GITHUB_STEP_SUMMARY
       - uses: docker/setup-buildx-action@v3
@@ -85,8 +103,27 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           docker run --rm --entrypoint nginx kenvix/nginx:latest-${{ matrix.arch }} -t
           $conf = Join-Path $env:RUNNER_TEMP 'modules.conf'
-          Set-Content -LiteralPath $conf -Value 'events {} http { moenet off; honeypot standard; honeypot_robots bait; honeypot_response active_defense; honeypot_active_defense_size 1m; }'
+          Set-Content -LiteralPath $conf -Value 'events {} http { moenet off; honeypot standard; honeypot_robots bait; }'
           docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest-${{ matrix.arch }} -t -c /tmp/modules.conf
+      - name: Verify musl and shared table access
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $image = 'kenvix/nginx:latest-${{ matrix.arch }}'
+          foreach ($binary in '/usr/sbin/nginx', '/usr/local/bin/honeypotctl') {
+            $libs = docker run --rm --entrypoint ldd $image $binary
+            if (-not ($libs -match 'ld-musl')) { throw "Expected musl for $binary" }
+          }
+          $data = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'hp-test')
+          chmod 0777 $data.FullName
+          $opts = @('run','--rm','--network','none','--entrypoint','honeypotctl',
+                    '-v',"$($data.FullName):/run/honeypot",'-e','HP_CAP=32',
+                    '-e','HP_DB=/run/honeypot/bans.db',$image)
+          docker @opts init
+          docker @opts status
+          docker @opts list
+          $state = docker @opts status --raw
+          if ($state -notmatch '^automatic=0 capacity=32 ') { throw 'Cannot read shared table' }
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}

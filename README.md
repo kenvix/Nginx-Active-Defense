@@ -2,9 +2,45 @@
 
 ## Docker Hub 镜像
 
-使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。`latest` 是多架构清单，拉取时按宿主架构自动选择，也可用 `--platform` 显式指定。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)。无需配置 `load_module`。启用封禁前，先在容器外初始化共享表，再把表所在目录以可读写方式挂载到 `/run/honeypot`，并给容器内的 Nginx 用户授予读写权限。共享表需要兼容的系统 C 库和体系结构，必须与运行容器的架构一致，不同架构的表不能互换。
+使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
+
+Nginx 和保存服务均可使用 `kenvix/nginx:latest`。在 Compose 的 `honeypotd` 服务中设置 `entrypoint: ["/usr/local/bin/honeypotctl"]` 和 `command: ["serve"]`。两个服务需使用相同架构，并对挂载到 `/run/honeypot` 的同一目录具有读写权限。将 `HP_DB` 指向持久化目录中的数据库文件。首次创建数据库时执行 `docker compose run --rm --no-deps honeypotd init`。运行期间只启动一个保存进程。使用 `docker compose exec -T honeypotd honeypotctl status` 查询状态。
 
 [发布工作流](.github/workflows/docker.yml) 每周一北京时间 03:23、主分支模块或发布流程变更时，以及手动触发时，读取上游默认分支的最新提交，在 amd64 与 arm64 的原生运行器上分别构建、校验后再合并为多架构清单。上游提交记录在工作流摘要及镜像标签 `io.kenvix.nginx.upstream` 中。
+
+### 两个容器的权限
+
+两个服务使用同一镜像，各自的权限由运行用户、Linux capabilities、网络模式和挂载范围决定。Compose 的 `user` 控制容器启动用户，Nginx 配置中的 `user` 控制工作进程的用户。
+
+| 服务 | 所需权限 |
+| --- | --- |
+| `nginx` | 监听业务端口，读取站点配置、证书和静态文件，写入日志，读写共享表 |
+| `honeypotd` | 读写共享表、SQLite 数据库及同目录下的 WAL 和共享内存文件。无需访问站点、证书或网络 |
+
+若两个容器均以 root 启动，且 Nginx 工作进程也以 root 运行，两者的用户权限相同。使用宿主机网络并挂载站点和证书的 Nginx 可访问更多资源。保存服务无需 `NET_ADMIN` 或特权模式。
+
+以下示例为保存服务使用独立的非 root 用户。请按宿主机实际情况选择 UID 和 GID，预先创建挂载目录并授予相应权限。Nginx 工作进程也必须能读写共享表。已有部署应先检查目录、表文件和数据库的属主与权限，再切换运行用户。
+
+```yaml
+services:
+  honeypotd:
+    image: kenvix/nginx:latest
+    entrypoint: ["/usr/local/bin/honeypotctl"]
+    command: ["serve"]
+    user: "65532:65532"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      HP_DB: /var/lib/honeypot/bans.db
+    volumes:
+      - ./table:/run/honeypot
+      - ./database:/var/lib/honeypot
+```
+
+在 Nginx 服务中挂载 `./table:/run/honeypot`，数据库目录仅挂载给保存服务。以上示例适用于新部署。升级时保留原有的 `HP_DB`、`HP_TABLE`、容量和挂载路径，不要重新初始化。两个服务均使用 `kenvix/nginx:latest` 时，执行一次 `docker compose pull nginx` 即可拉取镜像，然后执行 `docker compose up -d --pull never honeypotd nginx`。用 `docker compose exec -T nginx nginx -t` 检查配置，用 `docker compose exec -T honeypotd honeypotctl status` 确认共享表可读。
 
 本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。当前包含 [HoneyPot 蜜罐模块](modules/honeypot/README.md) 和 [MoeNet 网关模块](modules/moenet/README.md)，各模块的设计计划、实施台账、示例、部署文件和测试均保存在对应目录中。
 
