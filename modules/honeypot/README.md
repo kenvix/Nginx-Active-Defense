@@ -273,6 +273,6 @@ honeypot_robots_source /srv/www/public/robots.txt;
 
 ## 接收 FrpX 封禁报告
 
-为 honeypotd 设置 `HP_REPORT_SOCKET=/run/frpx-reports/ban.sock`，为 frps 设置 `FRPX_HP_SOCKET=/run/frpx-reports/ban.sock`、`FRPX_BAN_PROXIES=ssh-office`。frps 需启用 `honeypotEnabled` 并只读挂载同一份封禁表。两个进程共享套接字目录，honeypotd 需要目录写权限，frps 可以只读挂载该目录。目录应由 honeypotd 所有，权限设为 0750。套接字权限为 0660，所属组只应包含受信任的上报进程。
+为 honeypotd 设置 `HP_REPORT_SOCKET=/run/frpx-reports/ban.sock`，为 frps 设置 `FRPX_HP_SOCKET=/run/frpx-reports/ban.sock`、`FRPX_REPORT_KEY_FILE=/etc/frp/report.key`。frps 需启用 `honeypotEnabled` 并只读挂载同一份封禁表。两个进程共享套接字目录，honeypotd 需要目录写权限，frps 可以只读挂载该目录。目录应由 honeypotd 所有，权限设为 0750。套接字权限为 0660，所属组只应包含受信任的上报进程。
 
 每条 Unix 数据报仅携带一个按网络字节序编码的 16 字节 IPv6 地址。IPv4 使用 IPv4 映射地址。honeypotd 每轮最多处理 128 条报告，将有效地址自动封禁一小时，保留白名单和已有的手动封禁。报告不触发宿主机防火墙操作。未设置 HP_REPORT_SOCKET 时不创建套接字。
