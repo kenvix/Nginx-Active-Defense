@@ -149,16 +149,20 @@ int main(int argc, char **argv) {
     require(lookup(t, manual_key, BASE_TIME, 0) == MANUAL, "automatic ban replaced a manual entry");
     require(lookup(t, white_key, BASE_TIME, 0) == WHITE, "automatic ban replaced a white entry");
 
+    uint64_t write_start = monotonic_ns();
     for (unsigned i = 0; i < CAPACITY; ++i) {
         require(change(t, key_for(i), AUTO, UINT32_MAX, BASE_TIME) == 0,
                 "automatic ban insertion failed before capacity");
     }
+    uint64_t fill_ns = monotonic_ns() - write_start;
     require(atomic_load(&t->used) == CAPACITY, "table did not reach one million automatic bans");
 
+    write_start = monotonic_ns();
     for (unsigned i = CAPACITY; i < CAPACITY + EXTRA_BANS; ++i) {
         require(change(t, key_for(i), AUTO, UINT32_MAX, BASE_TIME) == 0,
                 "automatic ban insertion failed during eviction run");
     }
+    uint64_t eviction_ns = monotonic_ns() - write_start;
     require(atomic_load(&t->used) == CAPACITY, "used count changed after full-table evictions");
     for (unsigned i = 0; i < EXTRA_BANS; ++i) {
         require(lookup(t, key_for(i), BASE_TIME, 0) == 0U, "one of the first ten thousand bans was not evicted");
@@ -196,5 +200,8 @@ int main(int argc, char **argv) {
     printf("lookup_ops_per_type=%u hit_per_sec=%.0f miss_per_sec=%.0f hit_p99_ns=%" PRIu64
            " miss_p99_ns=%" PRIu64 " sink=%" PRIu64 "\n",
            THROUGHPUT_OPS, hit_rate, miss_rate, hit_p99, miss_p99, benchmark_sink);
+    printf("insert_ops=%u insert_ns_per_op=%.2f eviction_ops=%u eviction_ns_per_op=%.2f\n",
+           CAPACITY, (double)fill_ns / CAPACITY, EXTRA_BANS,
+           (double)eviction_ns / EXTRA_BANS);
     return EXIT_SUCCESS;
 }

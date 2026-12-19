@@ -43,9 +43,11 @@ finish:
   return result;
 }
 static sqlite3 *db;
+static sqlite3_stmt *insert_ban, *remove_ban;
 static table *t;
 static unsigned saved;
 static int pending = 1;
+int storage_ready(void) { return !pending; }
 static void printip(ip k, char *s) {
   if (IN6_IS_ADDR_V4MAPPED((struct in6_addr *)&k))
     inet_ntop(AF_INET, (char *)&k + 12, s, 46);
@@ -113,12 +115,20 @@ int sync_db(void) {
     return -1;
   if (pending && sqlite3_exec(db, "DELETE FROM bans", NULL, NULL, NULL))
     goto fail;
-  if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO bans VALUES(?,?,?,?,?)",
-                         -1, &insert, NULL) ||
-      sqlite3_prepare_v2(db, "DELETE FROM bans WHERE slot=?", -1, &remove,
-                         NULL))
+  if ((!insert_ban &&
+       sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO bans VALUES(?,?,?,?,?)",
+                          -1, &insert_ban, NULL)) ||
+      (!remove_ban &&
+       sqlite3_prepare_v2(db, "DELETE FROM bans WHERE slot=?", -1,
+                          &remove_ban, NULL)))
     goto fail;
+  insert = insert_ban;
+  remove = remove_ban;
   for (unsigned b = 0; b <= (t->cap + 4096) / 32; b++) {
+    /* An unchanged word needs no read-modify-write cache-line transfer.
+     * A concurrent update also increments changes and is saved next time. */
+    if (!pending && !atomic_load_explicit(&t->dirty[b], memory_order_relaxed))
+      continue;
     unsigned mask = atomic_exchange(&t->dirty[b], 0);
     if (pending)
       mask = ~0U;
@@ -127,20 +137,11 @@ int sync_db(void) {
       mask &= mask - 1;
       if (!i || i > t->cap + 4096)
         continue;
-      item *r = t->rows + i;
-      unsigned f, e, ts;
-      ip k;
-      do {
-        seq = t->seq;
-        f = r->flags;
-        e = r->until;
-        ts = r->time;
-        k = (ip){r->a, r->b};
-        if (seq & 1) {
-          prepare(t, now);
-          seq = 1;
-        }
-      } while ((seq & 1) || seq != t->seq);
+      row_snapshot row;
+      if (!snapshot_row(t, i, &row))
+        goto fail;
+      unsigned f = row.flags, e = row.until, ts = row.touched;
+      ip k = row.key;
       if (e && e <= now)
         f = 0;
       if (!f && pending)
@@ -159,17 +160,18 @@ int sync_db(void) {
       st = NULL;
     }
   }
+  sqlite3_reset(insert);
+  sqlite3_reset(remove);
   if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL))
     goto fail;
-  sqlite3_finalize(insert);
-  sqlite3_finalize(remove);
   pending = 0;
   saved = n;
   prepare(t, now);
   return 0;
 fail:
-  sqlite3_finalize(insert);
-  sqlite3_finalize(remove);
+  sqlite3_finalize(insert_ban);
+  sqlite3_finalize(remove_ban);
+  insert_ban = remove_ban = NULL;
   sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
   pending = 1;
   return -1;

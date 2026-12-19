@@ -6,6 +6,10 @@ typedef struct {
   uint64_t a, b;
 } ip;
 typedef struct {
+  ip key;
+  unsigned flags, until, touched;
+} row_snapshot;
+typedef struct {
   _Atomic uint64_t a, b;
   _Atomic unsigned time, until, flags, next;
 } item;
@@ -26,3 +30,4 @@ unsigned lookup(table *, ip, unsigned, int);
 int change(table *, ip, unsigned, unsigned, unsigned);
 void prepare(table *, unsigned);
 unsigned unban_all(table *);
+int snapshot_row(table *, unsigned, row_snapshot *);

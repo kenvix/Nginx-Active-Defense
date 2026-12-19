@@ -4,6 +4,8 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <stdint.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <zlib.h>
 
@@ -36,9 +38,10 @@ typedef struct {
   ngx_uint_t robots;
   ngx_str_t robots_source, robots_text;
   ngx_array_t *trusted, *exclude, *direct;
-  ngx_flag_t headers;
+  ngx_flag_t headers, error_pages;
+  ngx_str_t *pages;
   time_t duration;
-  ngx_str_t path;
+  ngx_str_t path, metrics_path, pause_path;
   ngx_http_complex_value_t *proxy, *client;
   ngx_flag_t late;
   ngx_uint_t profile;
@@ -50,6 +53,48 @@ typedef struct {
 } cfg;
 extern ngx_module_t ngx_http_honeypot_module;
 static table *db;
+static _Atomic uint32_t *pause_until;
+static inline int paused(unsigned now) {
+  return pause_until &&
+         atomic_load_explicit(pause_until, memory_order_relaxed) > now;
+}
+enum { METRIC_PROTOCOL = 7, METRIC_REPEAT, METRIC_OBSERVE, METRIC_COLUMNS };
+typedef _Atomic uint64_t metric_ring[2016][METRIC_COLUMNS];
+static metric_ring *metrics;
+
+/* Each counter carries its own five-minute epoch. A late worker must never
+ * clear a newer bucket when the seven-day ring wraps. */
+static inline void count_event(unsigned now, unsigned column) {
+  if (!metrics)
+    return;
+  uint64_t epoch = now / 300;
+  _Atomic uint64_t *cell = &(*metrics)[epoch % 2016][column];
+  uint64_t old = atomic_load_explicit(cell, memory_order_relaxed);
+  for (;;) {
+    uint64_t stamp = old >> 32;
+    if (stamp > epoch || (stamp == epoch && (uint32_t)old == UINT32_MAX))
+      return;
+    uint64_t next = stamp == epoch ? old + 1 : (epoch << 32) | 1;
+    if (atomic_compare_exchange_weak_explicit(cell, &old, next,
+          memory_order_relaxed, memory_order_relaxed))
+      return;
+  }
+}
+
+static metric_ring *open_metrics(const char *path) {
+  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
+  struct stat st;
+  void *p = MAP_FAILED;
+  if (fd < 0)
+    return NULL;
+  if (!flock(fd, LOCK_EX) && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+      (st.st_size == (off_t)sizeof(metric_ring) ||
+       (!st.st_size && !posix_fallocate(fd, 0, sizeof(metric_ring)))))
+    p = mmap(NULL, sizeof(metric_ring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  flock(fd, LOCK_UN);
+  close(fd);
+  return p == MAP_FAILED ? NULL : p;
+}
 static ngx_http_output_header_filter_pt next_header;
 static ngx_module_t *realip_module, *moenet_module;
 static u_char hp_defense_header[10];
@@ -210,9 +255,19 @@ static ngx_command_t commands[] = {
     OPT("_exclude", ngx_conf_set_str_array_slot, exclude, NULL),
     OPT("_direct", ngx_conf_set_str_array_slot, direct, NULL),
     OPT("_ban_duration", ngx_conf_set_sec_slot, duration, NULL),
+    {ngx_string("honeypot_error_pages"),
+     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
+     ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET, offsetof(cfg, error_pages),
+     NULL},
     {ngx_string("honeypot_headers"),
      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET, offsetof(cfg, headers),
+     NULL},
+    {ngx_string("honeypot_pause_file"), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+     ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, pause_path),
+     NULL},
+    {ngx_string("honeypot_metrics"), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+     ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, metrics_path),
      NULL},
     {ngx_string("honeypot_table"), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
      ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(cfg, path),
@@ -228,6 +283,7 @@ static void *create(ngx_conf_t *cf) {
     c->level = NGX_CONF_UNSET_UINT;
     c->robots = NGX_CONF_UNSET_UINT;
     c->require_encoding = NGX_CONF_UNSET_UINT;
+    c->error_pages = NGX_CONF_UNSET;
     c->headers = NGX_CONF_UNSET;
     c->duration = NGX_CONF_UNSET;
     c->exclude = NGX_CONF_UNSET_PTR;
@@ -327,6 +383,7 @@ static char *merge(ngx_conf_t *cf, void *parent, void *child) {
   ngx_hex_dump(c->bait.data + 1, nonce, 16);
   c->bait.len = 33;
   ngx_conf_merge_uint_value(c->level, p->level, 0);
+  ngx_conf_merge_value(c->error_pages, p->error_pages, 1);
   ngx_conf_merge_value(c->headers, p->headers, 1);
   ngx_conf_merge_sec_value(c->duration, p->duration, 0);
   ngx_conf_merge_ptr_value(c->direct, p->direct, NULL);
@@ -365,6 +422,19 @@ static ngx_int_t capture(ngx_http_request_t *r) {
   cfg *c = CONF(r);
   struct sockaddr *sa = r->connection->sockaddr;
   origin *peer;
+  /* MoeNet can run first in POST_READ. Keep the actual transport peer. */
+  if (realip_module) {
+    void *ctx = ngx_http_get_module_ctx(r, (*realip_module));
+    if (ctx) {
+      /* ngx_http_realip_ctx_t begins with connection and original sockaddr. */
+      typedef struct {
+        ngx_connection_t *connection;
+        struct sockaddr *sockaddr;
+      } realip_prefix;
+      ngx_memcpy(&sa, (u_char *)ctx + offsetof(realip_prefix, sockaddr),
+                 sizeof(sa));
+    }
+  }
   if (c->trusted || c->proxy || c->client || c->late) {
     peer = ngx_palloc(r->pool, sizeof(origin));
     if (!peer)
@@ -396,32 +466,21 @@ static int has(ngx_str_t s, const char *word) {
                                         n - 1) != NULL;
 }
 static int detect(cfg *c, ngx_str_t u, ngx_str_t args) {
-  static const char *sensitive[] = {"/.env",
-                                    "/.env.local",
-                                    "/.env.production",
-                                    "/.git/config",
-                                    "/.git/HEAD",
-                                    "/.svn/entries",
-                                    "/.aws/credentials",
-                                    "/dump.sql",
-                                    "/backup.zip",
-                                    "/wp-config.php.bak",
-                                    "/.docker/config.json",
-                                    "/.idea/workspace.xml",
-                                    NULL};
-  static const char *extra[] = {"/wp-login.php",
-                                "/xmlrpc.php",
-                                "/phpmyadmin/",
-                                "/phpinfo.php",
-                                "/actuator/env",
-                                "/server-status",
-                                "/adminer.php",
-                                "/debug/pprof/",
-                                "/web.config",
-                                "/manager/html",
-                                "/jenkins/",
-                                "/swagger-ui/",
-                                NULL};
+  static const ngx_str_t sensitive[] = {
+      ngx_string("/.env"), ngx_string("/.env.local"),
+      ngx_string("/.env.production"), ngx_string("/.git/config"),
+      ngx_string("/.git/HEAD"), ngx_string("/.svn/entries"),
+      ngx_string("/.aws/credentials"), ngx_string("/dump.sql"),
+      ngx_string("/backup.zip"), ngx_string("/wp-config.php.bak"),
+      ngx_string("/.docker/config.json"), ngx_string("/.idea/workspace.xml"),
+      ngx_null_string};
+  static const ngx_str_t extra[] = {
+      ngx_string("/wp-login.php"), ngx_string("/xmlrpc.php"),
+      ngx_string("/phpmyadmin/"), ngx_string("/phpinfo.php"),
+      ngx_string("/actuator/env"), ngx_string("/server-status"),
+      ngx_string("/adminer.php"), ngx_string("/debug/pprof/"),
+      ngx_string("/web.config"), ngx_string("/manager/html"),
+      ngx_string("/jenkins/"), ngx_string("/swagger-ui/"), ngx_null_string};
   ngx_uint_t l = c->level == 1 ? 5 : c->level;
   if (match(c->exclude, u, 1))
     return 0;
@@ -444,13 +503,12 @@ static int detect(cfg *c, ngx_str_t u, ngx_str_t args) {
           !ngx_strncasecmp(u.data + j, (u_char *)".php", 4))
         return 2;
   if (l >= 3)
-    for (int i = 0; sensitive[i]; i++)
-      if (u.len == ngx_strlen(sensitive[i]) &&
-          !ngx_memcmp(u.data, sensitive[i], u.len))
+    for (const ngx_str_t *path = sensitive; path->len; path++)
+      if (u.len == path->len && !ngx_memcmp(u.data, path->data, u.len))
         return 3;
   if (l >= 4)
-    for (int i = 0; extra[i]; i++)
-      if (u.len == ngx_strlen(extra[i]) && !ngx_memcmp(u.data, extra[i], u.len))
+    for (const ngx_str_t *path = extra; path->len; path++)
+      if (u.len == path->len && !ngx_memcmp(u.data, path->data, u.len))
         return 4;
   if (args.len > 8192)
     args.len = 8192;
@@ -1118,6 +1176,9 @@ static int is_upgrade_request(ngx_http_request_t *r);
 static ngx_int_t encoding_error(ngx_http_request_t *r);
 static ngx_int_t inspect(ngx_http_request_t *r, int late) {
   cfg *c = CONF(r);
+  if (c->late != late || (!db && !c->require_encoding) ||
+      r != r->main || r->internal)
+    return NGX_DECLINED;
   origin *src = ngx_http_get_module_ctx(r, ngx_http_honeypot_module);
   struct sockaddr *sa = r->connection->sockaddr;
   ip k = address(sa);
@@ -1125,8 +1186,7 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
   int rule, proxy = 0;
   ngx_str_t v;
   ngx_addr_t parsed;
-  if (c->late != late || ((!db || !(k.a | k.b)) && !c->require_encoding) ||
-      r != r->main || r->internal)
+  if (!(k.a | k.b) && !c->require_encoding)
     return NGX_DECLINED;
   if (!src)
     return NGX_DECLINED;
@@ -1175,13 +1235,15 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
         !is_upgrade_request(r) && !accepts_encoding(r, c->require_encoding))
       return encoding_error(r);
   }
-  if (!db || !(k.a | k.b))
+  if (!db || !(k.a | k.b) || paused(now))
     return NGX_DECLINED;
   f = lookup(db, k, now, 1);
   if (f == UINT32_MAX || f == WHITE)
     return NGX_DECLINED;
-  if (f)
+  if (f) {
+    count_event(now, METRIC_REPEAT);
     return block_response(r, proxy, c);
+  }
   if (!c->level)
     return NGX_DECLINED;
   rule = detect(c, src ? src->uri : r->uri, src ? src->args : r->args);
@@ -1191,8 +1253,11 @@ static ngx_int_t inspect(ngx_http_request_t *r, int late) {
     return decoy(r, c);
   ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
                 "honeypot level=%ui rule=%d", c->level, rule);
-  if (c->level == 1)
+  if (c->level == 1) {
+    count_event(now, METRIC_OBSERVE);
     return NGX_DECLINED;
+  }
+  count_event(now, rule - 1);
   change(db, k, AUTO | (proxy ? 0 : HOST), c->duration ? now + c->duration : 0,
          now);
   return rule == 7 ? reject(r, proxy) : block_response(r, proxy, c);
@@ -1346,41 +1411,113 @@ static int accepts_encoding(ngx_http_request_t *r, ngx_uint_t required) {
   return (accepted & ACCEPT_ANY) && (required & ~seen);
 }
 
-#define ENCODING_PAGE(formats)                                                 \
-  "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"               \
-  "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"     \
-  "<title>406 · 请更新浏览器 / Update your browser</title><style>"              \
-  ":root{color-scheme:light dark;--bg:#f0f5fa;--card:white;--fg:#132941;"      \
-  "--muted:#476079;--accent:#075fb9;--tint:#e8f3ff;--line:#d5e2ee}"           \
-  "@media(prefers-color-scheme:dark){:root{--bg:#0c1520;--card:#152233;"     \
-  "--fg:#eef6ff;--muted:#b4c9dd;--accent:#8bc7ff;--tint:#203a54;"             \
-  "--line:#31465c}}*{box-sizing:border-box}body{margin:0;min-height:100vh;"    \
-  "display:grid;place-items:center;padding:20px;background:var(--bg);"        \
-  "color:var(--fg);font:16px/1.75 system-ui,sans-serif}"                      \
-  "main{width:min(100%,34rem);padding:clamp(22px,6vw,44px);"                  \
-  "background:var(--card);border:1px solid var(--line);border-radius:22px;"   \
-  "box-shadow:0 18px 60px #10223a0d}header{display:flex;align-items:center;" \
-  "gap:14px;color:var(--accent);font:600 14px monospace}"                     \
-  "svg{background:var(--tint);border-radius:14px;padding:11px}"                \
-  "h1{font-size:clamp(23px,5vw,30px);line-height:1.35;margin:24px 0 12px}"    \
-  "p{color:var(--muted);margin:0 0 16px}strong{color:var(--fg)}"               \
-  "a{display:inline-block;border-radius:10px;background:var(--accent);"       \
-  "color:var(--card);padding:9px 22px;text-decoration:none;font-weight:600}"  \
-  "h1 span,p span{display:block;font-size:16px;font-weight:400;margin-top:4px;" \
-  "color:var(--muted)}p{font-size:15px}strong{display:block;margin-top:6px}"   \
-  "</style><main><header><svg width=\"48\" height=\"48\" viewBox=\"0 0 24 24\""\
-  " fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\""                \
-  " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">" \
-  "<rect x=\"2\" y=\"3\" width=\"20\" height=\"18\" rx=\"3\"/>"              \
-  "<path d=\"M2 8h20M12 18v-7m-3 3 3-3 3 3\"/></svg>HTTP 406</header>"       \
-  "<h1>请更新浏览器<span lang=\"en\">Please update your browser</span></h1>" \
-  "<p>需支持以下任一压缩格式<span lang=\"en\">Support for one of these " \
-  "formats is required</span><strong>" formats "</strong></p>"                \
-  "<a href=\"\">重试 / <span lang=\"en\">Retry</span></a></main></html>"
+enum { PAGE_BASIC = 508, PAGE_MODERN, PAGE_COUNT };
+static ngx_http_output_body_filter_pt next_body;
 
-static ngx_str_t encoding_basic = ngx_string(ENCODING_PAGE("gzip · Zstandard · Brotli"));
-static ngx_str_t encoding_modern = ngx_string(ENCODING_PAGE("Zstandard · Brotli"));
-#undef ENCODING_PAGE
+static ngx_int_t prepare_pages(ngx_conf_t *cf, cfg *mc) {
+  static const char layout[] =
+    "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<style>"
+    ":root{color-scheme:light dark;--bg:#f0f5fa;--card:white;--fg:#132941;"
+    "--muted:#476079;--accent:#075fb9;--tint:#e8f3ff;--line:#d5e2ee}"
+    "@media(prefers-color-scheme:dark){:root{--bg:#0c1520;--card:#152233;"
+    "--fg:#eef6ff;--muted:#b4c9dd;--accent:#8bc7ff;--tint:#203a54;"
+    "--line:#31465c}}*{box-sizing:border-box}body{margin:0;min-height:100vh;"
+    "display:grid;place-items:center;padding:20px;background:var(--bg);"
+    "color:var(--fg);font:16px/1.75 system-ui,sans-serif}"
+    "main{width:min(100%%,34rem);padding:clamp(22px,6vw,44px);"
+    "background:var(--card);border:1px solid var(--line);border-radius:22px;"
+    "box-shadow:0 18px 60px #10223a0d}header{display:flex;align-items:center;"
+    "gap:14px;color:var(--accent);font:600 14px monospace}"
+    "svg{background:var(--tint);border-radius:14px;padding:11px}"
+    "h1{font-size:clamp(23px,5vw,30px);line-height:1.35;margin:24px 0 12px}"
+    "p{color:var(--muted);margin:0 0 16px}strong{color:var(--fg)}"
+    "a{display:inline-block;border-radius:10px;background:var(--accent);"
+    "color:var(--card);padding:9px 22px;text-decoration:none;font-weight:600}"
+    "h1 span,p span{display:block;font-size:16px;font-weight:400;margin-top:4px;"
+    "color:var(--muted)}p{font-size:15px}strong{display:block;margin-top:6px}"
+    "</style><title>%V · %V / %V</title><main><header><svg width=\"48\" height=\"48\" viewBox=\"0 0 24 24\""
+    " fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\""
+    " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">"
+    "<rect x=\"2\" y=\"3\" width=\"20\" height=\"18\" rx=\"3\"/>"
+    "<path d=\"M2 8h20%V\"/></svg>HTTP %V</header>"
+    "<h1>%V<span lang=\"en\">%V</span></h1>%V"
+    "<a href=\"\">重试 / <span lang=\"en\">Retry</span></a></main></html>";
+  static ngx_str_t notice = ngx_string("M12 11v3m0 3v.1");
+  static ngx_str_t update = ngx_string("M12 18v-7m-3 3 3-3 3 3");
+#define PAGE(n, zh, en) \
+  {n, ngx_string(#n), ngx_string(zh), ngx_string(en), ngx_string("")}
+#define UPGRADE(slot, formats) \
+  {slot, ngx_string("406"), ngx_string("请更新浏览器"), \
+   ngx_string("Please update your browser"), \
+   ngx_string("<p>需支持以下任一压缩格式<span lang=\"en\">Support for one of " \
+              "these formats is required</span><strong>" formats "</strong></p>")}
+  static struct {
+    ngx_uint_t slot;
+    ngx_str_t code, zh, en, detail;
+  } pages[] = {
+      PAGE(400, "请求格式有误", "Bad request"),
+      PAGE(401, "请先登录", "Authentication required"),
+      PAGE(402, "需要付款", "Payment required"),
+      PAGE(403, "无权访问此页面", "Access denied"),
+      PAGE(404, "页面未找到", "Page not found"),
+      PAGE(405, "不支持此请求方法", "Method not allowed"),
+      PAGE(406, "无法提供所需的响应格式", "Requested format unavailable"),
+      PAGE(407, "请先通过代理身份验证", "Proxy authentication required"),
+      PAGE(408, "请求超时", "Request timed out"),
+      PAGE(409, "请求与当前状态冲突", "Request conflict"),
+      PAGE(410, "此资源已移除", "Resource no longer available"),
+      PAGE(411, "请指定请求正文长度", "Content length required"),
+      PAGE(412, "请求条件未满足", "Precondition failed"),
+      PAGE(413, "请求正文过大", "Request body too large"),
+      PAGE(414, "请求地址过长", "Request URI too long"),
+      PAGE(415, "不支持此媒体类型", "Unsupported media type"),
+      PAGE(416, "请求的范围超出限制", "Range not satisfiable"),
+      PAGE(421, "请求发往了错误的服务器", "Misdirected request"),
+      PAGE(429, "请求过于频繁", "Too many requests"),
+      PAGE(500, "服务器内部错误", "Internal server error"),
+      PAGE(501, "服务器不支持此功能", "Not implemented"),
+      PAGE(502, "上游服务响应异常", "Bad gateway"),
+      PAGE(503, "服务暂时不可用", "Service unavailable"),
+      PAGE(504, "网关等待超时", "Gateway timeout"),
+      PAGE(505, "不支持此 HTTP 版本", "HTTP version not supported"),
+      PAGE(507, "服务器存储空间不足", "Insufficient storage"),
+      UPGRADE(PAGE_BASIC, "gzip · Zstandard · Brotli"),
+      UPGRADE(PAGE_MODERN, "Zstandard · Brotli")};
+#undef UPGRADE
+#undef PAGE
+  mc->pages = ngx_pcalloc(cf->pool, PAGE_COUNT * sizeof(ngx_str_t));
+  if (!mc->pages)
+    return NGX_ERROR;
+  for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+    ngx_str_t *out = &mc->pages[pages[i].slot];
+    ngx_str_t *icon = pages[i].detail.len ? &update : &notice;
+    size_t size = sizeof(layout) + icon->len + pages[i].detail.len +
+                  2 * (pages[i].code.len + pages[i].zh.len + pages[i].en.len);
+    out->data = ngx_pnalloc(cf->pool, size);
+    if (!out->data)
+      return NGX_ERROR;
+    out->len = ngx_snprintf(out->data, size, layout, &pages[i].code,
+                            &pages[i].zh, &pages[i].en, icon, &pages[i].code,
+                            &pages[i].zh, &pages[i].en, &pages[i].detail) -
+               out->data;
+  }
+  return NGX_OK;
+}
+
+static ngx_str_t *page_for(ngx_http_request_t *r, ngx_uint_t slot) {
+  cfg *mc = ngx_http_get_module_main_conf(r, ngx_http_honeypot_module);
+  return &mc->pages[slot];
+}
+
+static void empty_error(ngx_http_request_t *r) {
+  r->headers_out.content_type.len = 0;
+  r->headers_out.content_type_len = 0;
+  r->headers_out.charset.len = 0;
+  r->headers_out.content_length_n = 0;
+  r->header_only = 1;
+}
 
 static ngx_int_t encoding_error(ngx_http_request_t *r) {
   ngx_table_elt_t *h = ngx_list_push(&r->headers_out.headers);
@@ -1401,7 +1538,13 @@ static ngx_int_t encoding_error(ngx_http_request_t *r) {
   ngx_str_t type = ngx_string("text/html; charset=utf-8");
   ngx_memzero(&body, sizeof(body));
   cfg *c = CONF(r);
-  body.value = (c->require_encoding & ACCEPT_GZIP) ? encoding_basic : encoding_modern;
+  if (c->error_pages) {
+    body.value = *page_for(r, (c->require_encoding & ACCEPT_GZIP)
+                                  ? PAGE_BASIC : PAGE_MODERN);
+  } else {
+    ngx_str_set(&body.value, "");
+    ngx_str_null(&type);
+  }
   ngx_int_t rc = ngx_http_send_response(r, 406, &type, &body);
   ngx_http_finalize_request(r, rc);
   return NGX_DONE;
@@ -1409,6 +1552,8 @@ static ngx_int_t encoding_error(ngx_http_request_t *r) {
 
 static ngx_int_t handle_request(ngx_http_request_t *r, int late) {
   cfg *c = CONF(r);
+  if (c->late != late || r != r->main || r->internal)
+    return NGX_DECLINED;
   ngx_http_complex_value_t body;
   ngx_str_t type = ngx_string("text/plain; charset=utf-8");
   ngx_int_t rc = inspect(r, late);
@@ -1432,7 +1577,8 @@ static ngx_int_t protocol(ngx_http_request_t *r) {
   unsigned now = ngx_time();
   if (!db || c->level < 2 || r != r->main || c->proxy || c->client ||
       c->trusted || r->request_line.len || r->internal ||
-      r->err_status != 400 || !r->request_start || !(b = r->header_in))
+      r->err_status != 400 || !r->request_start || !(b = r->header_in) ||
+      paused(now))
     return NGX_OK;
   if (r->request_start < b->start || r->request_start >= b->last)
     return NGX_OK;
@@ -1442,13 +1588,70 @@ static ngx_int_t protocol(ngx_http_request_t *r) {
   for (u_char *s = r->request_start; s < end; s++) {
     if (*s >= 0x21 && *s <= 0x7e && ngx_strchr("()<>@,;:[]{}=", *s)) {
       k = address(r->connection->sockaddr);
-      if (k.a | k.b)
+      if (k.a | k.b) {
+        count_event(now, METRIC_PROTOCOL);
         change(db, k, AUTO | PROTO, c->duration ? now + c->duration : 0, now);
+      }
       break;
     }
   }
   return NGX_OK;
 }
+/* The core special response sets err_status and an unqualified text/html
+ * type. An error_page redirect can retain err_status on a custom response. */
+static void select_error_page(ngx_http_request_t *r, cfg *c) {
+  ngx_http_headers_out_t *h = &r->headers_out;
+  ngx_http_core_loc_conf_t *clcf;
+  ngx_str_t *page;
+  if (r != r->main || r->err_status >= PAGE_BASIC || !r->expect_tested ||
+      h->content_length_n <= 0 || h->content_length || h->content_encoding ||
+      h->content_type.len != sizeof("text/html") - 1 ||
+      ngx_memcmp(h->content_type.data, "text/html", sizeof("text/html") - 1))
+    return;
+  if (r->internal) {
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (r->error_page || clcf->recursive_error_pages)
+      return;
+  }
+  if (!c->error_pages) {
+    empty_error(r);
+    return;
+  }
+  page = page_for(r, r->err_status);
+  if (!page->len)
+    return;
+  h->content_length_n = page->len;
+  ngx_str_set(&h->charset, "utf-8");
+  /* Address inspection is complete before the output filters run. */
+  ngx_http_set_ctx(r, page, ngx_http_honeypot_module);
+}
+
+static ngx_int_t error_body(ngx_http_request_t *r, ngx_chain_t *in) {
+  ngx_str_t *page;
+  ngx_buf_t *b;
+  ngx_chain_t out;
+  if (r->err_status < 400 || r->err_status >= PAGE_BASIC || !in ||
+      r != r->main)
+    return next_body(r, in);
+  page = page_for(r, r->err_status);
+  if (ngx_http_get_module_ctx(r, ngx_http_honeypot_module) != page)
+    return next_body(r, in);
+  ngx_http_set_ctx(r, NULL, ngx_http_honeypot_module);
+  b = ngx_calloc_buf(r->pool);
+  if (!b)
+    return NGX_ERROR;
+  b->pos = page->data;
+  b->last = b->pos + page->len;
+  b->memory = 1;
+  b->last_buf = 1;
+  b->last_in_chain = 1;
+  out.buf = b;
+  out.next = NULL;
+  for (; in; in = in->next)
+    in->buf->pos = in->buf->last;
+  return next_body(r, &out);
+}
+
 static ngx_int_t filter(ngx_http_request_t *r) {
   cfg *c = CONF(r);
   ngx_table_elt_t *h;
@@ -1473,12 +1676,15 @@ static ngx_int_t filter(ngx_http_request_t *r) {
     ngx_str_set(&h->key, "X-Powered-By");
     h->value = powered[c->profile];
   }
+  if (r->err_status >= 400)
+    select_error_page(r, c);
   return next_header(r);
 }
 static ngx_int_t init(ngx_conf_t *cf) {
   ngx_http_core_main_conf_t *m =
       ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
   cfg *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_honeypot_module);
+  ngx_http_core_srv_conf_t **servers = m->servers.elts;
   ngx_http_handler_pt *h;
   ngx_module_t **module;
   ngx_uint_t i;
@@ -1518,6 +1724,16 @@ static ngx_int_t init(ngx_conf_t *cf) {
   if (!h)
     return NGX_ERROR;
   *h = protocol;
+  for (i = 0; i < m->servers.nelts; i++) {
+    cfg *c = servers[i]->ctx->srv_conf[ngx_http_honeypot_module.ctx_index];
+    if (!c->error_pages)
+      continue;
+    if (prepare_pages(cf, mc) != NGX_OK)
+      return NGX_ERROR;
+    next_body = ngx_http_top_body_filter;
+    ngx_http_top_body_filter = error_body;
+    break;
+  }
   next_header = ngx_http_top_header_filter;
   ngx_http_top_header_filter = filter;
   return NGX_OK;
@@ -1526,6 +1742,28 @@ static ngx_int_t worker(ngx_cycle_t *cycle) {
   cfg *c = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_honeypot_module);
   if (!c)
     return NGX_OK;
+  if (c->pause_path.len) {
+    int fd = open((char *)c->pause_path.data, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    void *p = MAP_FAILED;
+    if (fd >= 0) {
+      if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == 4)
+        p = mmap(NULL, 4, PROT_READ, MAP_SHARED, fd, 0);
+      close(fd);
+    }
+    if (p == MAP_FAILED) {
+      ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                    "honeypot pause file unavailable: %V", &c->pause_path);
+    } else {
+      pause_until = p;
+    }
+  }
+  if (c->metrics_path.len) {
+    metrics = open_metrics((char *)c->metrics_path.data);
+    if (!metrics)
+      ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                    "honeypot metrics unavailable: %V", &c->metrics_path);
+  }
   db = attach_table(c->path.data ? (char *)c->path.data : "/run/honeypot/table",
                     0);
   if (!db)

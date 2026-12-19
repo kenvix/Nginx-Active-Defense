@@ -1,0 +1,22 @@
+[Unit]
+Description=Close one verified Nginx connection
+
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/hp-connection/close_connection.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=5
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallFilter=~@debug process_vm_readv process_vm_writev
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

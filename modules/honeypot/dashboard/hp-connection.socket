@@ -1,0 +1,13 @@
+[Unit]
+Description=HoneyPot connection management socket
+
+[Socket]
+ListenStream=/run/hp-connection/control.sock
+ExecStartPost=/usr/bin/chown 65532 /run/hp-connection/control.sock
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

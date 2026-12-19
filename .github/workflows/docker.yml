@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/docker.yml', 'modules/honeypot/**', 'modules/moenet/**']
+    paths: ['.github/workflows/docker.yml', 'modules/honeypot/**', 'modules/moenet/**', 'modules/frpx/**']
 permissions:
   contents: read
 concurrency:
@@ -52,7 +52,7 @@ jobs:
           $start = $recipe.LastIndexOf("`nRUN ", $pos)
           if ($start -lt 0) { throw 'Cannot locate the Nginx build step' }
           $flags = ''
-          foreach ($name in 'honeypot', 'moenet') {
+          foreach ($name in 'honeypot', 'moenet', 'frpx') {
             $target = New-Item -ItemType Directory -Path "upstream/local-modules/$name"
             $files = @('config', 'module.c')
             if ($name -eq 'honeypot') { $files += 'table.c', 'table.h' }
@@ -103,7 +103,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           docker run --rm --entrypoint nginx kenvix/nginx:latest-${{ matrix.arch }} -t
           $conf = Join-Path $env:RUNNER_TEMP 'modules.conf'
-          Set-Content -LiteralPath $conf -Value 'events {} http { moenet off; honeypot standard; honeypot_robots bait; }'
+          Set-Content -LiteralPath $conf -Value 'events {} http { frpx_routes /run/frpx/routes; moenet off; honeypot standard; honeypot_robots bait; }'
           docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest-${{ matrix.arch }} -t -c /tmp/modules.conf
       - name: Verify musl and shared table access
         run: |

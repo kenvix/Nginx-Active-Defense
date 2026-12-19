@@ -46,8 +46,26 @@ jobs:
         run: python3 modules/honeypot/tests/robots.py nginx-src
       - name: Check direct client encoding requirements and proxy exemptions
         run: python3 modules/honeypot/tests/require_encoding.py nginx-src
+      - name: Check default error pages and empty error responses
+        run: python3 modules/honeypot/tests/error_pages.py nginx-src
+      - name: Check multi-worker metrics and persistence
+        run: python3 modules/honeypot/tests/metrics.py nginx-src
+      - name: Check timed interception pause and recovery
+        run: python3 modules/honeypot/tests/pause.py nginx-src
+      - name: Check console mTLS, Nginx status and connection samples
+        run: python3 modules/honeypot/tests/dashboard.py
+      - name: Check certificate access and shared table management
+        run: python3 modules/honeypot/tests/dashboard_admin.py nginx-src
       - name: Check honeypotctl tables and raw output
         run: python3 modules/honeypot/tests/cli_output.py nginx-src
+      - name: Check HoneyPot rules and sparse persistence
+        run: |
+          python3 modules/honeypot/tests/rules.py nginx-src
+          python3 modules/honeypot/tests/store_sparse.py nginx-src
+          python3 modules/honeypot/tests/table_recovery.py
+          python3 modules/honeypot/tests/service_ready.py nginx-src
+      - name: Check MoeNet client address selection and log variables
+        run: python3 modules/moenet/tests/realip.py nginx-src
       - name: Exercise module test suites
         run: python3 test.py nginx-src
       - name: Check HoneyPot LRU at one million entries

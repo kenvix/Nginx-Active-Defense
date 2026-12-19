@@ -1,5 +1,7 @@
 # Nginx 模块集合
 
+[FrpX 网站转发](modules/frpx/README.md) 使用共享内存查询已注册的域名，通过 Unix 域套接字把请求转发到 frps。Nginx 负责 TLS，frpc 注册或注销网站后无需重载 Nginx。
+
 ## Docker Hub 镜像
 
 使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
@@ -42,7 +44,7 @@ services:
 
 在 Nginx 服务中挂载 `./table:/run/honeypot`，数据库目录仅挂载给保存服务。以上示例适用于新部署。升级时保留原有的 `HP_DB`、`HP_TABLE`、容量和挂载路径，不要重新初始化。两个服务均使用 `kenvix/nginx:latest` 时，执行一次 `docker compose pull nginx` 即可拉取镜像，然后执行 `docker compose up -d --pull never honeypotd nginx`。用 `docker compose exec -T nginx nginx -t` 检查配置，用 `docker compose exec -T honeypotd honeypotctl status` 确认共享表可读。
 
-本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。当前包含 [HoneyPot 蜜罐模块](modules/honeypot/README.md) 和 [MoeNet 网关模块](modules/moenet/README.md)，各模块的设计计划、实施台账、示例、部署文件和测试均保存在对应目录中。
+本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。各模块的配置和测试见 [HoneyPot](modules/honeypot/README.md)、[MoeNet](modules/moenet/README.md) 和 [FrpX](modules/frpx/README.md)。
 
 ## 统一构建
 

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>HoneyPot · 威胁态势</title>
+<script src="/theme.js"></script>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="bar">
+<div class="brand"><svg width="36" height="40" viewBox="0 0 36 40" fill="none" aria-hidden="true"><path d="M18 2 33 10v16l-15 11L3 26V10Z" stroke="currentColor" stroke-width="2.6"/><path d="m9 13 9 5 9-5v10l-9 6-9-6Z" fill="currentColor"/><path d="m11 10 7-4 7 4-7 4Z" fill="currentColor"/></svg>HoneyPot</div>
+<nav aria-label="主导航">
+<a href="#overview">威胁态势</a><a href="#nginx">Nginx 状态</a><a href="#connections">当前连接</a><a href="#bans">封禁记录</a>
+</nav>
+<div class="secure"><svg viewBox="0 0 24 24"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z M8 12l3 3 5-6"/></svg>mTLS</div>
+<div id="theme" class="switch" role="group" aria-label="外观">
+<button data-theme="auto" aria-label="跟随系统" title="跟随系统"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8"/></svg></button>
+<button data-theme="light" aria-label="浅色" title="浅色"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg></button>
+<button data-theme="dark" aria-label="深色" title="深色"><svg viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg></button>
+</div>
+</div></header>
+<main>
+<div class="heading"><div><h1 id="title">威胁态势</h1><div id="stamp" role="status">正在读取监控数据…</div></div>
+<div class="actions"><div id="ranges" class="switch"><button data-hours="1">1 小时</button><button data-hours="24" class="selected">24 小时</button><button data-hours="168">7 天</button></div>
+<button id="pause" hidden>暂停拦截</button>
+<button id="refresh" title="刷新数据" aria-label="刷新数据"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></div></div>
+<div id="pause-status" hidden role="status"></div>
+<dialog id="pause-dialog" aria-labelledby="pause-title">
+<div class="panel-title"><h2 id="pause-title">暂停拦截</h2><button class="dismiss" aria-label="关闭">×</button></div>
+<p id="pause-description"></p>
+<select id="pause-duration" aria-label="暂停时长"><option value="300">5 分钟</option><option value="900">15 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option></select>
+<button id="pause-submit" class="danger">确认暂停</button></dialog>
+<div role="alert" id="warning" hidden></div>
+<div id="cards" class="cards"></div>
+<div id="overview" class="grid">
+<section class="map-panel"><div class="panel-title"><h2>来源分布</h2><div class="switch small" id="mapmode"><button data-mode="bans" class="selected">封禁地址</button><button data-mode="connections">连接对端</button></div></div>
+<div class="map"><div class="viewport"><svg id="world" viewBox="0 0 900 385" tabindex="0" role="group" aria-label="全球来源分布"></svg></div><div id="mapnote"></div></div>
+<div id="places"></div></section>
+<section><div class="panel-title"><h2>规则命中分布</h2><small id="rule-period"></small></div><div id="donut"></div><div id="rules"></div></section>
+<section><div class="panel-title"><h2>威胁趋势</h2><small id="interval"></small></div><div id="traffic"></div></section>
+<section><div class="panel-title"><h2>实时连接</h2><a href="#nginx">Nginx 状态 ↗</a></div><div id="active"></div></section>
+</div>
+<div id="nginx" class="grid" hidden>
+<section><div class="panel-title"><h2>请求速率</h2><small>最近 1 小时 · 次/秒</small></div><div id="rps"></div></section>
+<section><h2>连接状态</h2><div id="states"></div></section>
+<section><div class="panel-title"><h2>并发连接</h2><small>最近 1 小时</small></div><div id="concurrency"></div></section>
+<section><h2>实例统计</h2><div id="totals"></div></section>
+</div>
+<dialog id="manage" aria-labelledby="manage-title">
+<div class="panel-title"><h2 id="manage-title">管理 IP</h2><button class="dismiss" aria-label="关闭" id="manage-close">×</button></div>
+<div class="admin-actions">
+<input id="target-ip" placeholder="输入 IPv4 或 IPv6 地址" aria-label="管理 IP 地址" autocomplete="off" maxlength="45">
+<button data-action="check">查询状态</button>
+<select id="duration" aria-label="有效期"><option value="3600">1 小时</option><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option><option value="0">永久</option></select>
+<button data-action="ban">封禁</button><button data-action="allow">加入白名单</button><button data-action="unban">移除记录</button>
+</div>
+<p id="action-result" role="status"></p>
+</dialog>
+<dialog id="confirm-action" aria-labelledby="question"><div class="panel-title"><h2 id="question"></h2><button class="dismiss" aria-label="关闭">×</button></div>
+<p id="details"></p><div class="actions"><button id="cancel">取消</button><button class="danger" id="confirm">确认操作</button></div></dialog>
+<section id="records"><div class="panel-title"><h2 id="listtitle"></h2><a id="all" href="#bans">查看全部 ↗</a>
+<div class="tools" hidden><button id="new-ip" hidden>管理 IP</button><button id="clear-bans" class="danger" hidden>解除全部封禁</button><input type="search" id="search" placeholder="搜索 IP 或地区" aria-label="搜索 IP 或地区"><select id="filter" aria-label="筛选类型"></select><button id="export">导出 CSV</button></div></div>
+<div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+<div class="pager" hidden>
+<small id="amount" aria-live="polite"></small>
+<label>每页 <select id="page-size" aria-label="每页显示条数"><option>10</option><option selected>15</option><option>20</option><option>30</option><option>50</option><option>100</option><option>200</option></select> 条</label>
+<div class="pages"><button id="prev" aria-label="上一页">‹</button><div id="numbers"></div><button id="next" aria-label="下一页">›</button></div>
+<label>前往 <input id="jump" type="number" inputmode="numeric" min="1" aria-label="目标页码"> 页</label>
+<button id="go">跳转</button>
+</div></section>
+<footer><span>HoneyPot · Nginx Active Defense</span><span><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a> · <a href="https://www.naturalearthdata.com" rel="noreferrer">Natural Earth</a></span></footer>
+</main>
+<div id="tip" hidden></div>
+<div id="notice" role="status"></div>
+<dialog id="location" aria-labelledby="address">
+<div class="panel-title"><h2 id="address"></h2><button id="close" class="dismiss" aria-label="关闭">×</button></div>
+<p id="region"></p>
+<div class="viewport"><svg viewBox="0 0 900 385" tabindex="0" role="group" aria-label="地址所在地区"></svg></div>
+<small>地理位置为 GeoIP 估算值</small>
+</dialog>
+</body></html>

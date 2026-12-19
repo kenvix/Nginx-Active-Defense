@@ -1,0 +1,24 @@
+services:
+  dashboard:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    user: "${HP_UID:-65532}:${HP_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HP_BIND: ${HP_BIND:-127.0.0.1}
+      HP_PORT: ${HP_PORT:-9443}
+      HP_TLS_CERT: /tls/server.pem
+      HP_TLS_KEY: /tls/server.key
+      HP_CLIENT_CA: /tls/client-ca.pem
+      HP_DB: /state/bans.db
+      HP_METRICS: /state/metrics
+      HP_STUB_STATUS: http://127.0.0.1:9081/status
+      HP_TCP_PORTS: ${HP_TCP_PORTS:-80,443}
+      HP_MMDB: /geoip/city.mmdb
+    volumes:
+      - ${HP_STATE_DIR:-/home/config/nad-state}:/state:ro
+      - ${HP_TLS_DIR:?Set HP_TLS_DIR to the directory containing the server identity and client CA}:/tls:ro
+      - ${HP_GEOIP_DIR:-../build/geoip}:/geoip:ro

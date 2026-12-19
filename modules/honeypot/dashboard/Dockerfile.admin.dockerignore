@@ -1,0 +1,10 @@
+*
+!table.c
+!table.h
+!dashboard/
+dashboard/*
+!dashboard/*.py
+!dashboard/*.html
+!dashboard/*.css
+!dashboard/*.js
+!dashboard/land.json

@@ -4,9 +4,35 @@ Linux 上的 Nginx 动态模块。在虚拟主机中设置检测级别，所有�
 
 [实施计划](docs/PLAN.md) · [实施及测试台账](docs/LEDGER.md) · [代理配置示例](examples/proxy.conf)
 
+## Web 控制台
+
+[控制台部署说明](dashboard/README.md)介绍了双向 TLS、Nginx 状态采集、GeoIP 城市库和 Docker Compose 配置。控制台展示规则趋势、连接、地址分布和封禁记录。所有访问都要求有效的客户端证书。启用管理模式后，指定的管理员证书可用于维护封禁表和白名单。
+
+在 `http` 中配置 `honeypot_metrics /run/honeypot/metrics;` 后，Nginx 工作进程按 5 分钟汇总最近 7 天的命中次数。默认不采集。控制台独立运行，不占用业务站点的监听端口。
+
+## 默认错误页
+
+`honeypot_error_pages on|off` 默认开启，独立于蜜罐检测级别。可在 `http` 中统一设置，在 `server` 中单独覆盖。
+
+```nginx
+http {
+    honeypot_error_pages on;
+
+    server {
+        server_name api.example.com;
+        honeypot_error_pages off;
+    }
+}
+```
+
+- `on` 使用中英文错误页，自动适应浅色和深色模式。普通 406 提示所需的响应格式不可用，压缩检查触发的 406 列出客户端需要支持的格式。
+- `off` 仅返回 HTTP 状态码和响应头，正文长度为 0。压缩检查仍然生效。
+
+开关适用于 Nginx 自带的 HTML 错误页和模块的压缩提示页。自定义 `error_page`、显式指定的 `return` 正文、直接转发的上游响应和重定向沿用站点配置。原本没有正文的错误响应保持为空。
+
 ## 客户端压缩能力检查
 
-406 页面提供中英文浏览器升级提示，列出当前站点接受的压缩格式，并提供重试按钮。
+开启错误页后，压缩检查的 406 页面提供中英文浏览器升级提示和重试按钮。
 
 在 `http` 或 `server` 中设置 `honeypot_require_encoding`。虚拟主机默认继承全局设置，可单独修改或关闭。
 

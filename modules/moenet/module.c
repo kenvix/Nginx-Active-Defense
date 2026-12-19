@@ -4,8 +4,11 @@
 
 extern ngx_module_t ngx_http_realip_module;
 typedef struct {
-  ngx_flag_t enabled;
+  ngx_flag_t enabled, real_ip, reject_xff, x_real_ip;
   ngx_array_t *keys;
+  ngx_radix_tree_t *trusted[2], *allow[2];
+  ngx_int_t source_index, auth_index;
+  ngx_http_variable_t *identity_vars[4];
 } config_t;
 /* Layout shared with ngx_http_realip_ctx_t in supported Nginx releases. */
 typedef struct {
@@ -15,15 +18,31 @@ typedef struct {
   ngx_str_t addr_text;
 } peer_t;
 static ngx_int_t init(ngx_conf_t *cf);
+static ngx_int_t variables(ngx_conf_t *cf);
+static void *location(ngx_conf_t *cf);
+static char *merge_location(ngx_conf_t *cf, void *parent, void *child);
+static char *network(ngx_conf_t *cf, ngx_command_t *cmd, void *data);
 static void *create(ngx_conf_t *cf) {
   config_t *c = ngx_pcalloc(cf->pool, sizeof(*c));
   if (c) {
     c->enabled = NGX_CONF_UNSET;
+    c->real_ip = c->reject_xff = c->x_real_ip = NGX_CONF_UNSET;
     c->keys = NGX_CONF_UNSET_PTR;
+    c->source_index = c->auth_index = -1;
   }
   return c;
 }
 static ngx_command_t commands[] = {
+    {ngx_string("moenet_x_real_ip"), NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG,
+     ngx_conf_set_flag_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(config_t, x_real_ip), NULL},
+    {ngx_string("moenet_real_ip"), NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG,
+     ngx_conf_set_flag_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(config_t, real_ip), NULL},
+    {ngx_string("moenet_reject_untrusted_xff"), NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG,
+     ngx_conf_set_flag_slot, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(config_t, reject_xff), NULL},
+    {ngx_string("moenet_trusted_proxy"), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+     network, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(config_t, trusted), NULL},
+    {ngx_string("moenet_allow_xff_from"), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+     network, NGX_HTTP_MAIN_CONF_OFFSET, offsetof(config_t, allow), NULL},
     {ngx_string("moenet"), NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG,
      ngx_conf_set_flag_slot, NGX_HTTP_MAIN_CONF_OFFSET,
      offsetof(config_t, enabled), NULL},
@@ -31,12 +50,114 @@ static ngx_command_t commands[] = {
      ngx_conf_set_str_array_slot, NGX_HTTP_MAIN_CONF_OFFSET,
      offsetof(config_t, keys), NULL},
     ngx_null_command};
-static ngx_http_module_t context = {NULL, init, create, NULL,
-                                    NULL, NULL, NULL,   NULL};
+static ngx_http_module_t context = {variables, init, create, NULL,
+                                    NULL, NULL, location, merge_location};
 ngx_module_t ngx_http_moenet_module = {
     NGX_MODULE_V1, &context, commands, NGX_HTTP_MODULE,
     NULL,          NULL,     NULL,     NULL,
     NULL,          NULL,     NULL,     NGX_MODULE_V1_PADDING};
+
+enum { DIRECT, XFF, PROTOCOL, MOENET, X_REAL_IP };
+/* Reject two independent address resolvers, including nested locations.
+ * The first field of ngx_http_realip_loc_conf_t is the 'from' array. */
+static void *location(ngx_conf_t *cf) {
+  return ngx_pcalloc(cf->pool, 1);
+}
+static char *merge_location(ngx_conf_t *cf, void *parent, void *child) {
+  config_t *c = ngx_http_conf_get_module_main_conf(cf, ngx_http_moenet_module);
+  if (c->real_ip == 1) {
+    ngx_array_t *from;
+    void *native = ngx_http_conf_get_module_loc_conf(cf, ngx_http_realip_module);
+    ngx_memcpy(&from, native, sizeof(from));
+    if (from) {
+      ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                         "moenet_real_ip cannot be combined with set_real_ip_from");
+      return NGX_CONF_ERROR;
+    }
+  }
+  return NGX_CONF_OK;
+}
+static ngx_http_variable_value_t sources[] = {
+    ngx_http_variable("direct"), ngx_http_variable("xff"),
+    ngx_http_variable("proxy_protocol"), ngx_http_variable("moenet"),
+    ngx_http_variable("x_real_ip")};
+static ngx_str_t variable_names[] = {
+    ngx_string("moenet_ip_source"), ngx_string("moenet_authenticated"),
+    ngx_string("moenet_via_gateway"), ngx_string("moenet_direct")};
+
+static ngx_int_t identity_disabled(ngx_http_request_t *r,
+                                   ngx_http_variable_value_t *v,
+                                   uintptr_t which) {
+  *v = which == 0 ? sources[DIRECT] :
+       which == 3 ? ngx_http_variable_true_value :
+                    (ngx_http_variable_value_t)ngx_http_variable("0");
+  return NGX_OK;
+}
+
+static ngx_int_t identity(ngx_http_request_t *r, ngx_http_variable_value_t *v,
+                          uintptr_t which) {
+  config_t *c = ngx_http_get_module_main_conf(r, ngx_http_moenet_module);
+  ngx_http_variable_value_t *src = &r->variables[c->source_index];
+  ngx_http_variable_value_t *auth = &r->variables[c->auth_index];
+  if (which == 0) {
+    *v = src->valid ? *src : sources[DIRECT];
+    return NGX_OK;
+  }
+  int authenticated = auth->valid && auth->data == ngx_http_variable_true_value.data;
+  int gateway = authenticated ||
+                (src->valid && src->data != sources[DIRECT].data);
+  int yes = which == 1 ? authenticated : (which == 2 ? gateway : !gateway);
+  *v = yes ? ngx_http_variable_true_value : (ngx_http_variable_value_t)ngx_http_variable("0");
+  return NGX_OK;
+}
+
+static ngx_int_t variables(ngx_conf_t *cf) {
+  config_t *c = ngx_http_conf_get_module_main_conf(cf, ngx_http_moenet_module);
+  for (ngx_uint_t i = 0; i < 4; i++) {
+    ngx_http_variable_t *v = ngx_http_add_variable(cf, &variable_names[i], 0);
+    if (!v)
+      return NGX_ERROR;
+    v->get_handler = identity_disabled;
+    v->data = i;
+    c->identity_vars[i] = v;
+  }
+  return NGX_OK;
+}
+
+static char *network(ngx_conf_t *cf, ngx_command_t *cmd, void *data) {
+  ngx_radix_tree_t **trees = (ngx_radix_tree_t **)((u_char *)data + cmd->offset);
+  ngx_str_t *args = cf->args->elts;
+  ngx_cidr_t cidr;
+  if (ngx_ptocidr(&args[1], &cidr) != NGX_OK)
+    return "expected an IP or network CIDR without host bits";
+  ngx_radix_tree_t **root = &trees[cidr.family != AF_INET];
+  if (!*root && !(*root = ngx_radix_tree_create(cf->pool, 0)))
+    return NGX_CONF_ERROR;
+#if (NGX_HAVE_INET6)
+  if (cidr.family == AF_INET6)
+    return ngx_radix128tree_insert(*root, cidr.u.in6.addr.s6_addr,
+           cidr.u.in6.mask.s6_addr, 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
+#endif
+  return ngx_radix32tree_insert(*root, ntohl(cidr.u.in.addr),
+         ntohl(cidr.u.in.mask), 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
+}
+
+static int contains(ngx_radix_tree_t **trees, struct sockaddr *sa) {
+  uint32_t key;
+  if (sa->sa_family == AF_INET) {
+    key = ((struct sockaddr_in *)sa)->sin_addr.s_addr;
+#if (NGX_HAVE_INET6)
+  } else if (sa->sa_family == AF_INET6) {
+    struct in6_addr *a = &((struct sockaddr_in6 *)sa)->sin6_addr;
+    if (!IN6_IS_ADDR_V4MAPPED(a))
+      return trees[1] && ngx_radix128tree_find(trees[1], a->s6_addr) != NGX_RADIX_NO_VALUE;
+    ngx_memcpy(&key, &a->s6_addr[12], sizeof(key));
+#endif
+  } else {
+    return 0;
+  }
+  return trees[0] && ngx_radix32tree_find(trees[0], ntohl(key)) != NGX_RADIX_NO_VALUE;
+}
 
 static void restore(void *data) {
   peer_t *p = data;
@@ -46,23 +167,29 @@ static void restore(void *data) {
 }
 static ngx_int_t recover(ngx_http_request_t *r) {
   ngx_pool_cleanup_t *cl;
-  if (!ngx_http_get_module_ctx(r, ngx_http_realip_module)) {
-    for (cl = r->main->pool->cleanup; cl; cl = cl->next)
-      if (cl->handler == restore) {
-        ngx_http_set_ctx(r, cl->data, ngx_http_realip_module);
-        break;
-      }
-  }
+  if (!r->internal ||
+      ngx_http_get_module_ctx(r, ngx_http_realip_module))
+    return NGX_DECLINED;
+  config_t *c = ngx_http_get_module_main_conf(r, ngx_http_moenet_module);
+  ngx_http_variable_value_t *auth = &r->variables[c->auth_index];
+  if (auth->valid && auth->data == ngx_http_variable_true_value.data)
+    ngx_http_set_ctx(r, &ngx_http_moenet_module, ngx_http_moenet_module);
+  ngx_http_variable_value_t *src = &r->variables[c->source_index];
+  if (!src->valid || src->data == sources[DIRECT].data)
+    return NGX_DECLINED;
+  for (cl = r->main->pool->cleanup; cl; cl = cl->next)
+    if (cl->handler == restore) {
+      ngx_http_set_ctx(r, cl->data, ngx_http_realip_module);
+      break;
+    }
   return NGX_DECLINED;
 }
-static ngx_int_t address(ngx_http_request_t *r, ngx_str_t ip) {
-  ngx_addr_t a;
+static ngx_int_t apply_address(ngx_http_request_t *r, ngx_addr_t a,
+                               ngx_str_t ip, ngx_uint_t source) {
   ngx_connection_t *c = r->connection;
   ngx_pool_cleanup_t *cl;
   peer_t *p;
-  ngx_int_t rc = ngx_parse_addr(r->pool, &a, ip.data, ip.len);
-  if (rc != NGX_OK)
-    return rc == NGX_ERROR ? 500 : 400;
+  config_t *conf = ngx_http_get_module_main_conf(r, ngx_http_moenet_module);
   cl = ngx_pool_cleanup_add(r->pool, sizeof(peer_t));
   if (!cl)
     return 500;
@@ -73,6 +200,93 @@ static ngx_int_t address(ngx_http_request_t *r, ngx_str_t ip) {
   c->sockaddr = a.sockaddr;
   c->socklen = a.socklen;
   c->addr_text = ip;
+  r->variables[conf->source_index] = sources[source];
+  return NGX_DECLINED;
+}
+
+static ngx_int_t address(ngx_http_request_t *r, ngx_str_t ip, ngx_uint_t source,
+                         in_port_t port) {
+  ngx_addr_t a;
+  ngx_int_t rc = ngx_parse_addr(r->pool, &a, ip.data, ip.len);
+  if (rc != NGX_OK)
+    return rc == NGX_ERROR ? 500 : 400;
+  if (source == PROTOCOL)
+    ngx_inet_set_port(a.sockaddr, port);
+  return apply_address(r, a, ip, source);
+}
+
+/* Walk multiple XFF fields from right to left without changing the header list. */
+static ngx_int_t forwarded(ngx_http_request_t *r, config_t *c,
+                           ngx_table_elt_t *first) {
+  ngx_table_elt_t *one = first, **fields = &one;
+  size_t n = 1;
+  if (first->next) {
+    for (ngx_table_elt_t *h = first->next; h; h = h->next)
+      n++;
+    fields = ngx_palloc(r->pool, n * sizeof(*fields));
+    if (!fields)
+      return 500;
+    size_t i = 0;
+    for (ngx_table_elt_t *h = first; h; h = h->next)
+      fields[i++] = h;
+  }
+  ngx_addr_t a;
+  ngx_str_t text;
+  while (n) {
+    ngx_str_t field = fields[--n]->value;
+    u_char *end = field.data + field.len;
+    for (;;) {
+      while (end > field.data && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+      u_char *start = end;
+      while (start > field.data && start[-1] != ',')
+        start--;
+      u_char *p = start;
+      while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+      if (p == end)
+        return 400;
+      ngx_int_t rc = ngx_parse_addr_port(r->pool, &a, p, end - p);
+      if (rc != NGX_OK)
+        return rc == NGX_ERROR ? 500 : 400;
+      if ((!n && start == field.data) || !contains(c->trusted, a.sockaddr))
+        goto selected;
+      if (start == field.data)
+        break;
+      end = start - 1;
+    }
+  }
+selected:
+  text.data = ngx_pnalloc(r->pool, NGX_INET6_ADDRSTRLEN);
+  if (!text.data)
+    return 500;
+  text.len = ngx_sock_ntop(a.sockaddr, a.socklen, text.data, NGX_INET6_ADDRSTRLEN, 0);
+  return apply_address(r, a, text, XFF);
+}
+
+static ngx_int_t resolve_peer(ngx_http_request_t *r, config_t *c, int auth) {
+  if (c->real_ip != 1)
+    return NGX_DECLINED;
+  ngx_connection_t *conn = r->connection;
+  ngx_proxy_protocol_t *pp = conn->proxy_protocol;
+  ngx_table_elt_t *xff = r->headers_in.x_forwarded_for;
+  if (pp && pp->src_addr.len) {
+    if (!auth && !contains(c->trusted, conn->sockaddr))
+      return 403;
+    return address(r, pp->src_addr, PROTOCOL, pp->src_port);
+  }
+  ngx_table_elt_t *xri = c->x_real_ip == 1 ? r->headers_in.x_real_ip : NULL;
+  if (!xff && !xri)
+    return NGX_DECLINED;
+  if (contains(c->trusted, conn->sockaddr)) {
+    if (xff)
+      return forwarded(r, c, xff);
+    if (xri->next || !xri->value.len)
+      return 400;
+    return address(r, xri->value, X_REAL_IP, 0);
+  }
+  if (!auth && c->reject_xff == 1 && !contains(c->allow, conn->sockaddr))
+    return 428;
   return NGX_DECLINED;
 }
 static ngx_int_t route(ngx_http_request_t *r, ngx_str_t host) {
@@ -86,9 +300,9 @@ static ngx_int_t route(ngx_http_request_t *r, ngx_str_t host) {
   ngx_table_elt_t *h;
 #if nginx_version >= 1029003
   in_port_t port = 0;
-  rc = ngx_http_validate_host(&host, &port, r->pool, 1);
+  rc = ngx_http_validate_host(&host, &port, r->pool, 0);
 #else
-  rc = ngx_http_validate_host(&host, r->pool, 1);
+  rc = ngx_http_validate_host(&host, r->pool, 0);
 #endif
   if (rc != NGX_OK)
     return rc == NGX_ERROR ? 500 : 400;
@@ -192,7 +406,8 @@ static ngx_int_t process(ngx_http_request_t *r) {
   ngx_list_t *l = &r->headers_in.headers;
   ngx_list_part_t *p, *q;
   ngx_table_elt_t *h, *token = NULL, *ip = NULL, *domain = NULL, **slot;
-  ngx_uint_t i, dup = 0, found = 0, ok;
+  ngx_list_part_t *first = NULL;
+  ngx_uint_t i, first_index = 0, dup = 0, ok;
   ngx_int_t rc;
   config_t *c = ngx_http_get_module_main_conf(r, ngx_http_moenet_module);
   for (p = &l->part; p; p = p->next) {
@@ -200,7 +415,10 @@ static ngx_int_t process(ngx_http_request_t *r) {
     for (i = 0; i < p->nelts; i++) {
       if (!STARTS(h[i].key, "MoeNet-"))
         continue;
-      found = 1;
+      if (!first) {
+        first = p;
+        first_index = i;
+      }
       if (IS(h[i].key, "MoeNet-Gateway-Token"))
         slot = &token;
       else if (IS(h[i].key, GUEST "IP"))
@@ -214,21 +432,32 @@ static ngx_int_t process(ngx_http_request_t *r) {
       *slot = &h[i];
     }
   }
-  if (!found)
-    return NGX_DECLINED;
+  if (!first)
+    return resolve_peer(r, c, 0);
   ok = !dup && token && token->value.len && valid(c, token->value);
   /* Split list parts to preserve pointers to parsed standard headers. */
-  for (p = &l->part; p; p = p->next) {
+  for (p = first; p; p = p->next) {
     h = p->elts;
-    for (i = 0; i < p->nelts; i++) {
+    for (i = p == first ? first_index : 0; i < p->nelts; i++) {
       if (!STARTS(h[i].key, "MoeNet-") ||
           (ok && STARTS(h[i].key, GUEST) && &h[i] != ip))
         continue;
+      ngx_uint_t end = i + 1;
+      while (end < p->nelts && STARTS(h[end].key, "MoeNet-") &&
+             (!ok || !STARTS(h[end].key, GUEST) || &h[end] == ip))
+        end++;
+      if (end == p->nelts) {
+        p->nelts = i;
+        /* Parsed header pointers can still reference the removed entries. */
+        if (l->last == p)
+          l->nalloc = i;
+        break;
+      }
       q = ngx_palloc(r->pool, sizeof(*q));
       if (!q)
         return 500;
-      q->elts = h + i + 1;
-      q->nelts = p->nelts - i - 1;
+      q->elts = h + end;
+      q->nelts = p->nelts - end;
       q->next = p->next;
       p->nelts = i;
       p->next = q;
@@ -269,11 +498,13 @@ static ngx_int_t process(ngx_http_request_t *r) {
       return rc;
   }
   /* Only authenticated requests carry this marker, even without a guest IP. */
-  if (ok)
+  if (ok) {
     ngx_http_set_ctx(r, &ngx_http_moenet_module, ngx_http_moenet_module);
+    r->variables[c->auth_index] = ngx_http_variable_true_value;
+  }
   if (ok && ip && ip->value.len)
-    return address(r, ip->value);
-  return NGX_DECLINED;
+    return address(r, ip->value, MOENET, 0);
+  return resolve_peer(r, c, ok);
 }
 static ngx_int_t init(ngx_conf_t *cf) {
   config_t *c = ngx_http_conf_get_module_main_conf(cf, ngx_http_moenet_module);
@@ -283,13 +514,26 @@ static ngx_int_t init(ngx_conf_t *cf) {
   ngx_uint_t i;
   ngx_uint_t phases[] = {NGX_HTTP_POST_READ_PHASE, NGX_HTTP_PREACCESS_PHASE,
                          NGX_HTTP_SERVER_REWRITE_PHASE, NGX_HTTP_REWRITE_PHASE};
+  if ((c->real_ip == 1 && c->enabled != 1) ||
+      (c->real_ip != 1 && (c->reject_xff == 1 || c->x_real_ip == 1 || c->trusted[0] ||
+       c->trusted[1] || c->allow[0] || c->allow[1]))) {
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "MoeNet proxy settings require moenet on and moenet_real_ip on");
+    return NGX_ERROR;
+  }
   if (c->enabled != 1)
     return NGX_OK;
+  c->source_index = ngx_http_get_variable_index(cf, &variable_names[0]);
+  c->auth_index = ngx_http_get_variable_index(cf, &variable_names[1]);
+  if (c->source_index < 0 || c->auth_index < 0)
+    return NGX_ERROR;
   if (c->keys == NGX_CONF_UNSET_PTR)
     goto bad;
   for (i = 0; i < c->keys->nelts; i++)
     if (!((ngx_str_t *)c->keys->elts)[i].len)
       goto bad;
+  for (i = 0; i < 4; i++)
+    c->identity_vars[i]->get_handler = identity;
   for (i = 0; i < 4; i++) {
     h = ngx_array_push(&m->phases[phases[i]].handlers);
     if (!h)

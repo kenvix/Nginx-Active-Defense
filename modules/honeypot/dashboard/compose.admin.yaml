@@ -1,0 +1,15 @@
+services:
+  dashboard:
+    build:
+      context: ..
+      dockerfile: dashboard/Dockerfile.admin
+    environment:
+      HP_ADMIN_CERT: /tls/admin.pem
+      HP_TABLE: /run/honeypot/table
+    volumes:
+      - type: bind
+        source: ${HP_STATE_DIR:-/home/config/nad-state}/table
+        target: /run/honeypot/table
+        read_only: false
+        bind:
+          create_host_path: false

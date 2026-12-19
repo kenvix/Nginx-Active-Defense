@@ -105,6 +105,24 @@ http {{
         request(400, token="good", ip="bad")
         request(421, domain="unknown.test")
         request(400, domain="")
+        for headers, guest in (
+            (["MoeNet-Site-Domain: target.test", "MoeNet-Gateway-Token: good",
+              "MoeNet-Gateway-Real-Guest-IP: 192.0.2.44"], "192.0.2.44"),
+            (["MoeNet-Gateway-Token: good", "MoeNet-Gateway-Real-Guest-IP: 2001:db8::44",
+              "MoeNet-Site-Domain: target.test"], "2001:db8::44"),
+            (["MoeNet-Site-Domain: target.test", "MoeNet-Gateway-Real-Guest-IP: 192.0.2.45",
+              "MoeNet-Gateway-Token: good"], "192.0.2.45"),
+        ):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                raw.sendall(("GET / HTTP/1.0\r\n" + "\r\n".join(headers) + "\r\n\r\n").encode())
+                res = http.client.HTTPResponse(raw)
+                res.begin()
+                body = res.read()
+                assert res.status == 200, (res.status, body, headers)
+                out = json.loads(body)
+                assert out["host"] == "target.test" and out["peer"] == "127.0.0.1", out
+                assert out["x-real-ip"] == out["x-forwarded-for"] == guest, out
+                assert not any(k.startswith("moenet-") for k in out), out
         print("MoeNet integration tests passed")
     finally:
         proc.terminate()

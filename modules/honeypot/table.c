@@ -7,6 +7,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #define MAGIC 0x48504f540006ULL
+uint32_t hp_pause_get(_Atomic uint32_t *deadline) {
+  return atomic_load_explicit(deadline, memory_order_relaxed);
+}
+void hp_pause_set(_Atomic uint32_t *deadline, uint32_t value) {
+  atomic_store_explicit(deadline, value, memory_order_relaxed);
+}
 typedef struct {
   unsigned slot, time, pos, order;
 } rank_t;
@@ -135,6 +141,28 @@ static void mark(table *t, unsigned i) {
   atomic_fetch_add(&t->changes, 1);
 }
 static void lock_table(table *t);
+static void copy_row(item *r, row_snapshot *out) {
+  out->key = (ip){r->a, r->b};
+  out->flags = r->flags;
+  out->until = r->until;
+  out->touched = r->time;
+}
+int snapshot_row(table *t, unsigned i, row_snapshot *out) {
+  if (!i || i > t->cap + 4096)
+    return 0;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    unsigned seq = t->seq;
+    if (seq & 1)
+      continue;
+    copy_row(t->rows + i, out);
+    if (seq == t->seq)
+      return 1;
+  }
+  lock_table(t);
+  copy_row(t->rows + i, out);
+  pthread_mutex_unlock(&t->lock);
+  return 1;
+}
 static unsigned find_ip(table *t, ip k) {
   unsigned i = t->heads[bucket(k)], left = t->cap + 4096;
   while (i && left--) {
@@ -175,6 +203,7 @@ unsigned lookup(table *t, ip k, unsigned now, int touch) {
 static void lock_table(table *t) {
   int rc = pthread_mutex_lock(&t->lock);
   if (rc == EOWNERDEAD) {
+    t->seq |= 1U;
     for (unsigned b = 0; b < BUCKETS; b++)
       t->heads[b] = 0;
     t->used = 0;

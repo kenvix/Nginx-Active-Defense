@@ -2,13 +2,14 @@ use std::{
     env,
     ffi::{c_char, CString},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 extern "C" {
     fn start(file: *const c_char, path: *const c_char, cap: u32, create: i32) -> i32;
     fn stopped() -> i32;
     fn backup_db(path: *const c_char, dest: *const c_char) -> i32;
     fn sync_db() -> i32;
+    fn storage_ready() -> i32;
     fn control(path: *const c_char, cmd: *const c_char, val: *const c_char, sec: u32) -> i32;
 }
 fn main() {
@@ -53,14 +54,29 @@ fn main() {
             std::process::exit(rc)
         }
         let mut ready = false;
+        let mut retry_ms = 100u64;
+        let mut sync_failed = false;
+        let mut last_report = Instant::now();
         loop {
-            if unsafe { sync_db() } != 0 {
-                eprintln!("database snapshot pending");
+            let synced = unsafe { sync_db() } == 0;
+            if !synced {
+                if !sync_failed || last_report.elapsed() >= Duration::from_secs(30) {
+                    eprintln!("database snapshot pending");
+                    last_report = Instant::now();
+                }
                 if cmd == "init" {
                     std::process::exit(1)
                 }
+                sync_failed = true;
+                retry_ms = (retry_ms * 2).min(5000);
+            } else {
+                if sync_failed {
+                    eprintln!("database snapshots resumed");
+                }
+                sync_failed = false;
+                retry_ms = 100;
             }
-            if !ready && cmd == "serve" {
+            if !ready && cmd == "serve" && synced && unsafe { storage_ready() != 0 } {
                 if let Some(path) = env::var_os("NOTIFY_SOCKET") {
                     let sock = std::os::unix::net::UnixDatagram::unbound().expect("notify socket");
                     sock.send_to(b"READY=1", path).expect("notify systemd");
@@ -73,7 +89,7 @@ fn main() {
             if cmd == "init" {
                 return;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(retry_ms));
         }
     }
     if cmd == "unban-all" && args.len() != 2 {
