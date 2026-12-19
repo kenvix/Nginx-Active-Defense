@@ -45,6 +45,12 @@ finish:
 static sqlite3 *db;
 static sqlite3_stmt *insert_ban, *remove_ban;
 static table *t;
+int report_ip(const unsigned char *bytes) {
+  ip key;
+  unsigned now = (unsigned)time(NULL);
+  memcpy(&key, bytes, sizeof(key));
+  return change(t, key, AUTO, now + 3600, now);
+}
 static unsigned saved;
 static int pending = 1;
 int storage_ready(void) { return !pending; }

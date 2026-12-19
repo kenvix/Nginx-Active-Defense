@@ -270,3 +270,9 @@ honeypot_robots_source /srv/www/public/robots.txt;
 ## 性能边界
 
 模块只检查路径和前 8192 字节查询参数，不解析正文。自动记录按 Nginx 可见命中更新使用时间，更新间隔 60 秒。内核拒绝的数据包不会刷新时间。规则匹配使用静态路径表及有限字符串比较。100 万条配置使用约 65.4 MiB 的共享映射。容器建议为表所在的 tmpfs 至少分配 128 MiB，尤其需要检查默认大小为 64 MiB 的挂载点。实际容量和测试范围见台账。
+
+## 接收 FrpX 封禁报告
+
+为 honeypotd 设置 `HP_REPORT_SOCKET=/run/frpx-reports/ban.sock`，为 frps 设置 `FRPX_HP_SOCKET=/run/frpx-reports/ban.sock`、`FRPX_BAN_PROXIES=ssh-office`。frps 需启用 `honeypotEnabled` 并只读挂载同一份封禁表。两个进程共享套接字目录，honeypotd 需要目录写权限，frps 可以只读挂载该目录。目录应由 honeypotd 所有，权限设为 0750。套接字权限为 0660，所属组只应包含受信任的上报进程。
+
+每条 Unix 数据报仅携带一个按网络字节序编码的 16 字节 IPv6 地址。IPv4 使用 IPv4 映射地址。honeypotd 每轮最多处理 128 条报告，将有效地址自动封禁一小时，保留白名单和已有的手动封禁。报告不触发宿主机防火墙操作。未设置 HP_REPORT_SOCKET 时不创建套接字。

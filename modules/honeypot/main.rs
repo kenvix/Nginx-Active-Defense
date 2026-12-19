@@ -6,12 +6,35 @@ use std::{
 };
 extern "C" {
     fn start(file: *const c_char, path: *const c_char, cap: u32, create: i32) -> i32;
+    fn report_ip(bytes: *const u8) -> i32;
     fn stopped() -> i32;
     fn backup_db(path: *const c_char, dest: *const c_char) -> i32;
     fn sync_db() -> i32;
     fn storage_ready() -> i32;
     fn control(path: *const c_char, cmd: *const c_char, val: *const c_char, sec: u32) -> i32;
 }
+fn report_socket() -> std::io::Result<Option<std::os::unix::net::UnixDatagram>> {
+    use std::os::unix::{fs::{FileTypeExt, PermissionsExt}, net::UnixDatagram};
+    use std::{fs, path::PathBuf};
+    let Some(path) = env::var_os("HP_REPORT_SOCKET").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let parent = path.parent().filter(|_| path.is_absolute()).expect("absolute HP_REPORT_SOCKET");
+    assert_eq!(fs::metadata(parent)?.permissions().mode() & 0o022, 0, "unsafe report directory");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        assert!(meta.file_type().is_socket(), "expected a socket");
+        let probe = UnixDatagram::unbound()?;
+        match probe.connect(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
+            _ => return Err(std::io::ErrorKind::AddrInUse.into()),
+        }
+    }
+    let sock = UnixDatagram::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+    sock.set_nonblocking(true)?;
+    Ok(Some(sock))
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     let path = CString::new(env::var("HP_TABLE").unwrap_or("/run/honeypot/table".into())).unwrap();
@@ -53,11 +76,26 @@ fn main() {
             eprintln!("storage initialization failed: {rc}");
             std::process::exit(rc)
         }
+        let reports = if cmd == "serve" { report_socket().expect("HP_REPORT_SOCKET") } else { None };
         let mut ready = false;
         let mut retry_ms = 100u64;
         let mut sync_failed = false;
         let mut last_report = Instant::now();
         loop {
+            if let Some(sock) = &reports {
+                let mut bytes = [0u8; 17];
+                for _ in 0..128 {
+                    match sock.recv(&mut bytes) {
+                        Ok(16) => {
+                            if unsafe { report_ip(bytes.as_ptr()) } != 0 {
+                                eprintln!("could not apply reported IP");
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
             let synced = unsafe { sync_db() } == 0;
             if !synced {
                 if !sync_failed || last_report.elapsed() >= Duration::from_secs(30) {

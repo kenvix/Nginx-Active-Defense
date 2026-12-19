@@ -64,6 +64,7 @@ jobs:
           python3 modules/honeypot/tests/store_sparse.py nginx-src
           python3 modules/honeypot/tests/table_recovery.py
           python3 modules/honeypot/tests/service_ready.py nginx-src
+          python3 modules/honeypot/tests/report_socket.py
       - name: Check MoeNet client address selection and log variables
         run: python3 modules/moenet/tests/realip.py nginx-src
       - name: Exercise module test suites

@@ -134,3 +134,7 @@ PROXY protocol 监听测试和 MoeNet 联合测试均通过。非可信连接缺
 ## 2026-12-15 主动防御豁免范围
 
 非可信来源的 PROXY protocol 不再豁免主动防御和 IP 检测：按实际 TCP 对端执行检测，命中后返回主动防御响应并封禁实际对端。主动防御响应仅对以下情况豁免：HoneyPot 识别为反向代理、RealIP 已接管客户端地址、MoeNet Key 验证通过（即使未提供访客 IP）。
+
+## FrpX 封禁报告
+
+honeypotd 通过可选的 Unix 数据报套接字接收地址，复用共享表的自动封禁和持久化流程。`tests/report_socket.py` 覆盖 IPv4、IPv6、报文长度、手动记录、到期时间和重启恢复。
