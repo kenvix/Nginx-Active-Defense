@@ -66,6 +66,8 @@ python3 test.py /path/to/nginx-source
 
 GitHub Actions 会自动发现 `modules/` 下含有 `config` 文件的目录，并将这些模块加入同一次 Nginx 配置与构建流程。新增模块如需额外系统依赖，应同时更新 `.github/workflows/ci.yml`。
 
+Linux CI 还会单独检出上游 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)（固定为 v2.1），作为动态模块加入同一轮 Nginx 构建，并在上传的产物中包含其 `.so`。
+
 ## 添加模块
 
 在 `modules/<模块名>` 下保存 Nginx `config` 文件、模块源码和该模块的文档。需要额外构建辅助程序时添加 `build.py`，需要自动测试时添加 `test.py`。构建脚本接收 Nginx 源码目录作为唯一参数，测试脚本接收同一 Nginx 构建目录作为唯一参数。没有辅助程序或测试的模块可以省略对应脚本。

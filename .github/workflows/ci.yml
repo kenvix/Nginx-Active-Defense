@@ -19,6 +19,12 @@ jobs:
           repository: nginx/nginx
           ref: ${{ matrix.version }}
           path: nginx-src
+      - uses: actions/checkout@v4
+        with:
+          repository: dannote/socks-nginx-module
+          ref: b0fc0ebccb2e33a9040c77b0dedacc07c234f8b9 # v2.1
+          path: socks-nginx-module
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -34,6 +40,11 @@ jobs:
               ForEach-Object { "--add-dynamic-module=$($_.FullName)" }
           )
           if ($moduleOptions.Count -eq 0) { throw 'No dynamic modules were found.' }
+          $socksModule = Join-Path $root 'socks-nginx-module'
+          if (-not (Test-Path -LiteralPath (Join-Path $socksModule 'config'))) {
+            throw 'The socks-nginx-module checkout is missing.'
+          }
+          $moduleOptions += "--add-dynamic-module=$socksModule"
           Set-Location -LiteralPath 'nginx-src'
           # The Nginx repository keeps configure in auto/; there is no top-level copy.
           & ./auto/configure --with-compat --with-http_realip_module --with-http_v2_module @moduleOptions
