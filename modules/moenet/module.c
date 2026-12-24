@@ -232,7 +232,7 @@ static ngx_int_t forwarded(ngx_http_request_t *r, config_t *c,
   }
   ngx_addr_t a;
   ngx_str_t text;
-  while (n) {
+  do {
     ngx_str_t field = fields[--n]->value;
     u_char *end = field.data + field.len;
     for (;;) {
@@ -255,7 +255,7 @@ static ngx_int_t forwarded(ngx_http_request_t *r, config_t *c,
         break;
       end = start - 1;
     }
-  }
+  } while (n);
 selected:
   text.data = ngx_pnalloc(r->pool, NGX_INET6_ADDRSTRLEN);
   if (!text.data)

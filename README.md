@@ -2,9 +2,43 @@
 
 [FrpX 网站转发](modules/frpx/README.md) 使用共享内存查询已注册的域名，通过 Unix 域套接字把请求转发到 frps。Nginx 负责 TLS，frpc 注册或注销网站后无需重载 Nginx。
 
+[SOCKS5 代理](modules/socks/README.md) 可让 Nginx 通过指定的 SOCKS5 服务器访问 `proxy_pass` 指定的 HTTP 或 HTTPS 服务。
+
+## Windows x64 安装包
+
+[Windows 构建脚本](windows/build.ps1) 从 Nginx 上游源码构建主程序，静态编入 MoeNet 和 SOCKS5。此版本使用 HTTP，未编入 OpenSSL。HoneyPot 和 FrpX 依赖 Unix 接口，未包含在 Windows 安装包中。
+
+双击 MSI 并授予安装程序管理员权限。安装完成后，Windows 自动启动 `NginxActiveDefense` 服务，并在每次开机时启动它。服务使用内置账户 `NT AUTHORITY\NetworkService`。默认只监听 [127.0.0.1:18080](http://127.0.0.1:18080/)，访问首页应返回 `nginx ready`。
+
+安装目录为 `%ProgramFiles%\Nginx Active Defense`。服务账户可以读取配置，只能在安装目录下的 `logs` 和 `temp` 中写入文件。以管理员身份编辑 `conf\nginx.conf` 后，在管理员 PowerShell 中检查配置并重启服务。
+
+```powershell
+Set-Location -LiteralPath "$env:ProgramFiles\Nginx Active Defense"
+.\nginx.exe -t
+if ($LASTEXITCODE -eq 0) { Restart-Service -Name NginxActiveDefense }
+```
+
+在 Windows 设置的“已安装的应用”中卸载 Nginx Active Defense。卸载程序会停止并注销服务，移除程序文件，保留 `conf\nginx.conf`、日志及运行时生成的文件。再次安装时沿用已有的主配置。
+
+### 从源码构建 MSI
+
+安装 PowerShell 7.3 或更高版本、Visual Studio 的“使用 C++ 的桌面开发”工作负载、MSYS2 和 WiX Toolset 3.14。将 WiX 的 `bin` 目录加入 PATH，或通过 `-WixBin` 指定目录。在仓库根目录运行以下命令。
+
+```powershell
+pwsh -File .\windows\build.ps1 -Bash C:\msys64\usr\bin\bash.exe
+```
+
+脚本下载 Nginx、PCRE2 和 zlib 源码，用 MSYS2 Bash 执行上游配置脚本，再用 MSVC 和 WiX 生成 `build\NginxActiveDefense-1.30.9-x64.msi`。
+
+### 自动发布
+
+当 `main` 分支上的 `windows/`、`modules/moenet/`、`modules/socks/` 或 [Windows 工作流](.github/workflows/windows.yml) 有变更时，GitHub Actions 会构建 MSI，测试安装、服务账户、HTTP 响应、重启和卸载。测试通过后，工作流将同一份 MSI 发布到 [GitHub Releases](https://github.com/kenvix/Nginx-Active-Defense/releases/latest)，并自动生成发行说明。标签格式为 `windows-v<Nginx 版本>-<工作流运行编号>`。
+
+在 Actions 中选择 Windows installer 并从 `main` 手动运行，也会发布新版本。拉取请求只构建和测试。
+
 ## Docker Hub 镜像
 
-使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot、[MoeNet](modules/moenet/README.md) 和 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
+使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot、[MoeNet](modules/moenet/README.md)、[FrpX](modules/frpx/README.md) 和 [SOCKS5](modules/socks/README.md) 模块，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
 
 Nginx 和保存服务均可使用 `kenvix/nginx:latest`。在 Compose 的 `honeypotd` 服务中设置 `entrypoint: ["/usr/local/bin/honeypotctl"]` 和 `command: ["serve"]`。两个服务需使用相同架构，并对挂载到 `/run/honeypot` 的同一目录具有读写权限。将 `HP_DB` 指向持久化目录中的数据库文件。首次创建数据库时执行 `docker compose run --rm --no-deps honeypotd init`。运行期间只启动一个保存进程。使用 `docker compose exec -T honeypotd honeypotctl status` 查询状态。
 
@@ -44,7 +78,7 @@ services:
 
 在 Nginx 服务中挂载 `./table:/run/honeypot`，数据库目录仅挂载给保存服务。以上示例适用于新部署。升级时保留原有的 `HP_DB`、`HP_TABLE`、容量和挂载路径，不要重新初始化。两个服务均使用 `kenvix/nginx:latest` 时，执行一次 `docker compose pull nginx` 即可拉取镜像，然后执行 `docker compose up -d --pull never honeypotd nginx`。用 `docker compose exec -T nginx nginx -t` 检查配置，用 `docker compose exec -T honeypotd honeypotctl status` 确认共享表可读。
 
-本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。各模块的配置和测试见 [HoneyPot](modules/honeypot/README.md)、[MoeNet](modules/moenet/README.md) 和 [FrpX](modules/frpx/README.md)。
+本仓库以 `modules/<模块名>` 组织独立的 Nginx 动态模块。各模块的配置和测试见 [HoneyPot](modules/honeypot/README.md)、[MoeNet](modules/moenet/README.md)、[FrpX](modules/frpx/README.md) 和 [SOCKS5](modules/socks/README.md)。
 
 ## 统一构建
 
@@ -66,8 +100,6 @@ python3 test.py /path/to/nginx-source
 
 GitHub Actions 会自动发现 `modules/` 下含有 `config` 文件的目录，并将这些模块加入同一次 Nginx 配置与构建流程。新增模块如需额外系统依赖，应同时更新 `.github/workflows/ci.yml`。
 
-Linux CI 与 Docker 发布工作流还会单独检出上游 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)（固定为 v2.1）：前者将其作为动态模块加入同一轮 Nginx 构建并在上传的产物中包含其 `.so`，后者将其静态编译进 Docker 镜像。
-
 ## 添加模块
 
 在 `modules/<模块名>` 下保存 Nginx `config` 文件、模块源码和该模块的文档。需要额外构建辅助程序时添加 `build.py`，需要自动测试时添加 `test.py`。构建脚本接收 Nginx 源码目录作为唯一参数，测试脚本接收同一 Nginx 构建目录作为唯一参数。没有辅助程序或测试的模块可以省略对应脚本。
@@ -79,3 +111,4 @@ Linux CI 与 Docker 发布工作流还会单独检出上游 [socks-nginx-module]
 - `build.py`、`test.py`：仓库统一构建与测试入口
 - `modules/honeypot/`：HoneyPot Nginx 模块及其全部文档、测试和部署文件
 - `modules/moenet/`：MoeNet Nginx 网关模块及其文档、示例和测试
+- `modules/socks/`：SOCKS5 代理模块、配置示例和集成测试

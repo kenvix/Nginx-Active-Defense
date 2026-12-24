@@ -1,0 +1,6 @@
+ngx_addon_name=ngx_http_socks_module
+ngx_module_type=HTTP
+ngx_module_name=$ngx_addon_name
+ngx_module_srcs="$ngx_addon_dir/module.c"
+ngx_module_deps="$ngx_addon_dir/ngx_http_socks_proxy.h $ngx_addon_dir/ngx_http_socks_upstream.h"
+. auto/module

@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/docker.yml', 'modules/honeypot/**', 'modules/moenet/**', 'modules/frpx/**']
+    paths: ['.github/workflows/docker.yml', 'modules/honeypot/**', 'modules/moenet/**', 'modules/frpx/**', 'modules/socks/**']
 permissions:
   contents: read
 concurrency:
@@ -39,12 +39,6 @@ jobs:
           repository: macbre/docker-nginx-http3
           path: upstream
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: dannote/socks-nginx-module
-          ref: b0fc0ebccb2e33a9040c77b0dedacc07c234f8b9 # v2.1
-          path: socks-nginx-module
-          persist-credentials: false
       - name: Add static modules to the upstream build stage
         run: |
           $ErrorActionPreference = 'Stop'
@@ -58,20 +52,16 @@ jobs:
           $start = $recipe.LastIndexOf("`nRUN ", $pos)
           if ($start -lt 0) { throw 'Cannot locate the Nginx build step' }
           $flags = ''
-          foreach ($name in 'honeypot', 'moenet', 'frpx') {
+          foreach ($name in 'honeypot', 'moenet', 'frpx', 'socks') {
             $target = New-Item -ItemType Directory -Path "upstream/local-modules/$name"
             $files = @('config', 'module.c')
             if ($name -eq 'honeypot') { $files += 'table.c', 'table.h' }
+            if ($name -eq 'socks') { $files += 'ngx_http_socks_proxy.h', 'ngx_http_socks_upstream.h' }
             foreach ($source in $files) {
               Copy-Item -LiteralPath "modules/$name/$source" -Destination $target.FullName
             }
             $flags += "--add-module=/usr/src/local-modules/$name "
           }
-          $socks = New-Item -ItemType Directory -Path upstream/local-modules/socks
-          foreach ($source in 'config', 'ngx_http_socks_module.c', 'ngx_http_proxy_module.h', 'ngx_http_socks_upstream.h') {
-            Copy-Item -LiteralPath "socks-nginx-module/$source" -Destination $socks.FullName
-          }
-          $flags += '--add-module=/usr/src/local-modules/socks '
           $recipe = $recipe.Replace($anchor, $anchor + $flags)
           $recipe = $recipe.Insert($start + 1, "COPY local-modules/ /usr/src/local-modules/`n")
           $ctl = New-Item -ItemType Directory -Path upstream/local-ctl
@@ -114,7 +104,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           docker run --rm --entrypoint nginx kenvix/nginx:latest-${{ matrix.arch }} -t
           $conf = Join-Path $env:RUNNER_TEMP 'modules.conf'
-          Set-Content -LiteralPath $conf -Value 'events {} http { frpx_routes /run/frpx/routes; moenet off; honeypot standard; honeypot_robots bait; server { listen 18080; location / { proxy_pass http://127.0.0.1:1; socks_pass socks5://127.0.0.1:1080; } } }'
+          Set-Content -LiteralPath $conf -Value 'events {} http { frpx_routes /run/frpx/routes; moenet off; honeypot standard; honeypot_robots bait; server { listen 127.0.0.1:8080; location / { proxy_pass http://127.0.0.1:8081; socks_pass socks5://127.0.0.1:1080; } } }'
           docker run --rm --entrypoint nginx --volume "${conf}:/tmp/modules.conf:ro" kenvix/nginx:latest-${{ matrix.arch }} -t -c /tmp/modules.conf
       - name: Verify musl and shared table access
         run: |

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Nginx Active Defense" Language="1033" Version="$(var.Version)"
+           Manufacturer="Kenvix" UpgradeCode="507F9566-C839-4F96-B630-49F3C565CC71">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Work)\licenses.rtf" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Nginx Active Defense">
+          <Component Id="Host" Guid="*" Win64="yes">
+            <File Id="HostExe" Source="$(var.Work)\nginx-service.exe" KeyPath="yes" />
+            <ServiceInstall Id="InstallService" Name="NginxActiveDefense" DisplayName="Nginx Active Defense"
+                            Description="Nginx HTTP server with MoeNet and SOCKS5" Account="NT AUTHORITY\NetworkService"
+                            Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" />
+            <ServiceControl Id="ControlService" Name="NginxActiveDefense" Start="install"
+                            Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+          <Component Id="Server" Guid="7147712A-E022-4AC2-9CBC-6791E8DA16F1" Win64="yes">
+            <File Source="$(var.Source)\objs\nginx.exe" KeyPath="yes" />
+            <File Source="$(var.Work)\licenses.rtf" />
+          </Component>
+          <Directory Id="ConfigDir" Name="conf">
+            <Component Id="Configuration" Guid="*" Win64="yes" Permanent="yes" NeverOverwrite="yes">
+              <CreateFolder>
+                <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;NS)" />
+              </CreateFolder>
+              <File Source="$(var.Packaging)\nginx.conf" KeyPath="yes" />
+            </Component>
+            <Component Id="Mime" Guid="*" Win64="yes">
+              <File Source="$(var.Source)\conf\mime.types" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="logs" Name="logs">
+            <Component Id="Create_logs" Guid="d4a170c7-237c-4782-b686-911bab0d5edb" Win64="yes">
+              <CreateFolder>
+                <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1201bf;;;NS)(A;OICIIO;0x1301bf;;;NS)" />
+              </CreateFolder>
+            </Component>
+          </Directory>
+          <Directory Id="temp" Name="temp">
+            <Component Id="Create_temp" Guid="51ea2dfa-c400-4c3a-b0ef-1eea6de3ccce" Win64="yes">
+              <CreateFolder>
+                <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1201bf;;;NS)(A;OICIIO;0x1301bf;;;NS)" />
+              </CreateFolder>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Nginx Active Defense" Level="1">
+      <ComponentRef Id="Host" />
+      <ComponentRef Id="Server" />
+      <ComponentRef Id="Configuration" />
+      <ComponentRef Id="Mime" />
+      <ComponentRef Id="Create_logs" />
+      <ComponentRef Id="Create_temp" />
+    </Feature>
+  </Product>
+</Wix>

@@ -1,0 +1,74 @@
+name: Windows installer
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['windows/**', 'modules/moenet/**', 'modules/socks/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', 'modules/moenet/**', 'modules/socks/**', '.github/workflows/windows.yml']
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build Nginx and MSI
+        run: |
+          .\windows\build.ps1 -Bash C:\msys64\usr\bin\bash.exe -WixBin "$env:WIX\bin"
+      - name: Install, restart and uninstall
+        run: |
+          .\windows\test.ps1 -Msi (Get-Item build\*.msi).FullName
+      - uses: actions/upload-artifact@v6
+        with:
+          name: NginxActiveDefense-x64
+          path: build/*.msi
+          if-no-files-found: error
+
+  release:
+    needs: installer
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: NginxActiveDefense-x64
+          path: dist
+      - name: Publish tested Windows installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $files = @(Get-ChildItem -LiteralPath dist -File -Filter '*.msi')
+          if ($files.Count -ne 1 -or $files[0].Name -cnotmatch '^NginxActiveDefense-(\d+\.\d+\.\d+)-x64\.msi$') {
+              throw 'Expected exactly one versioned Windows x64 installer'
+          }
+          $version = $Matches[1]
+          $tag = "windows-v$version-$env:GITHUB_RUN_NUMBER"
+          $title = "Nginx $version for Windows x64 (build $env:GITHUB_RUN_NUMBER)"
+          $repo = $env:GITHUB_REPOSITORY
+          if ([int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
+              $PSNativeCommandUseErrorActionPreference = $false
+              $draft = gh release view $tag --repo $repo --json isDraft --jq '.isDraft'
+              $found = $LASTEXITCODE -eq 0
+              $PSNativeCommandUseErrorActionPreference = $true
+              if ($found) {
+                  if ($draft -eq 'true') {
+                      gh release upload $tag $files[0].FullName --repo $repo --clobber
+                      gh release edit $tag --repo $repo --draft=false --latest
+                  }
+                  return
+              }
+          }
+          gh release create $tag $files[0].FullName --repo $repo --target $env:GITHUB_SHA --title $title --generate-notes --latest
