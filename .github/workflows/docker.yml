@@ -56,14 +56,14 @@ jobs:
             $target = New-Item -ItemType Directory -Path "upstream/local-modules/$name"
             $files = @('config', 'module.c')
             if ($name -eq 'honeypot') { $files += 'table.c', 'table.h' }
-            if ($name -eq 'socks') { $files += 'ngx_http_socks_proxy.h', 'ngx_http_socks_upstream.h' }
+            if ($name -eq 'socks') { $files += 'transport.h', 'prepare.py' }
             foreach ($source in $files) {
               Copy-Item -LiteralPath "modules/$name/$source" -Destination $target.FullName
             }
             $flags += "--add-module=/usr/src/local-modules/$name "
           }
           $recipe = $recipe.Replace($anchor, $anchor + $flags)
-          $recipe = $recipe.Insert($start + 1, "COPY local-modules/ /usr/src/local-modules/`n")
+          $recipe = $recipe.Insert($start + 1, "RUN apk add --no-cache python3`nCOPY local-modules/ /usr/src/local-modules/`n")
           $ctl = New-Item -ItemType Directory -Path upstream/local-ctl
           New-Item -ItemType Directory -Path "$($ctl.FullName)/dashboard" | Out-Null
           Copy-Item modules/honeypot/dashboard/collectors.py "$($ctl.FullName)/dashboard/"

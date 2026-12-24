@@ -33,9 +33,9 @@ foreach ($module in 'moenet', 'socks') {
     Copy-Item -LiteralPath "$root\modules\$module\config" -Destination "$src\$module"
 }
 Copy-Item -LiteralPath "$root\modules\moenet\module.c" -Destination "$src\moenet"
-Copy-Item -Path "$root\modules\socks\*.h" -Destination "$src\socks"
-Copy-Item -LiteralPath "$root\modules\socks\module.c" -Destination "$src\socks\socks_impl.c"
-Copy-Item -LiteralPath "$PSScriptRoot\socks.c" -Destination "$src\socks\module.c"
+foreach ($file in 'module.c', 'transport.h', 'prepare.py') {
+    Copy-Item -LiteralPath "$root\modules\socks\$file" -Destination "$src\socks"
+}
 Push-Location -LiteralPath $src
 try {
     $flags = @(

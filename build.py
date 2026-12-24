@@ -22,7 +22,10 @@ modules = sorted(
 if not modules:
     raise SystemExit(f"No Nginx modules found under {modules_dir}")
 
-sp.run(["make", "modules"], cwd=nginx, check=True)
+targets = ["modules"]
+if "ngx_http_upstream_transport.c" in (nginx / "objs" / "Makefile").read_text():
+    targets.append("objs/nginx")
+sp.run(["make", "-f", "objs/Makefile", *targets], cwd=nginx, check=True)
 for module in modules:
     builder = module / "build.py"
     if builder.is_file():

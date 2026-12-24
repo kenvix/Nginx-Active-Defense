@@ -88,7 +88,7 @@ services:
 python3 build.py /path/to/nginx-source
 ```
 
-统一构建脚本会在同一份 Nginx 源码中构建所有已配置的动态模块，再依次运行各模块自己的 `build.py`，用于生成该模块附带的程序。构建产物写入 Nginx 源码的 `objs` 目录。
+统一构建脚本会在同一份 Nginx 源码中构建所有已配置的动态模块，再依次运行各模块自己的 `build.py`，用于生成该模块附带的程序。构建产物写入 Nginx 源码的 `objs` 目录。启用 [SOCKS5 客户端](modules/socks/README.md) 时，配置阶段需要 Python 3，统一构建脚本还会编译配套的 Nginx 主程序。部署时需同时更新主程序和 SOCKS5 动态模块。
 
 ## 统一测试
 

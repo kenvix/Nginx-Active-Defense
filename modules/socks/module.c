@@ -3,13 +3,11 @@
  */
 
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
 
-#include "ngx_http_socks_proxy.h"
-#include "ngx_http_socks_upstream.h"
-
-#pragma GCC diagnostic pop
+#include "transport.h"
 
 
 #define NGX_HTTP_SOCKS_VERSION                0x05
@@ -23,6 +21,8 @@
 #define NGX_HTTP_SOCKS_ADDR_DOMAIN_NAME       0x03
 
 #define NGX_HTTP_SOCKS_MAX_RESPONSE_LEN (7 + 255)
+#define NGX_HTTP_SOCKS_IDLE_RESERVE 32
+#define NGX_HTTP_SOCKS_IDLE_CEILING 512
 
 
 typedef struct {
@@ -32,13 +32,18 @@ typedef struct {
 
 
 typedef struct {
+    ngx_http_handler_pt handler;
     ngx_http_upstream_srv_conf_t *upstream;
     ngx_str_t greeting;
     ngx_str_t auth;
     ngx_str_t connect;
     ngx_queue_t cache;
     ngx_uint_t idle;
+    ngx_uint_t reserved;
     ngx_uint_t max_idle;
+#if (NGX_LINUX)
+    size_t read_lowat;
+#endif
     ngx_http_socks_vars_t vars;
     ngx_str_t username;
     ngx_str_t password;
@@ -54,16 +59,23 @@ typedef struct {
     ngx_sockaddr_t sockaddr;
     socklen_t socklen;
     ngx_str_t connect;
+    unsigned reserved:1;
 } ngx_http_socks_tunnel_t;
 
 
 typedef struct {
-    ngx_http_proxy_ctx_t proxy;
+    ngx_http_upstream_resolved_t *resolved;
+    ngx_str_t destination;
+    void (*finalize)(ngx_http_request_t *r, ngx_int_t rc);
     ngx_http_socks_loc_conf_t *conf;
     ngx_http_socks_tunnel_t *tunnel;
     ngx_http_socks_vars_t vars;
     ngx_str_t connect;
     ngx_uint_t reuse;
+#if (NGX_LINUX)
+    unsigned lowat_active:1;
+    unsigned lowat_disabled:1;
+#endif
 
     enum {
         socks_auth = 0,
@@ -77,25 +89,21 @@ typedef struct {
 
     size_t offset;
     size_t response_len;
-    u_char buf[NGX_HTTP_SOCKS_MAX_RESPONSE_LEN];
+    u_char *buf;
 } ngx_http_socks_ctx_t;
 
 
 static ngx_int_t
 ngx_http_socks_eval(ngx_http_request_t *r, ngx_http_socks_ctx_t *ctx,
-                    ngx_http_socks_loc_conf_t *plcf);
+                    ngx_http_socks_loc_conf_t *slcf);
 static char *
 ngx_http_socks_pass(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
-static void ngx_http_socks_upstream_init(ngx_http_request_t *r);
-static void ngx_http_socks_upstream_init_request(ngx_http_request_t *r);
 static void
 ngx_http_socks_upstream_handler(ngx_http_request_t *r, ngx_http_upstream_t *u);
 static ngx_int_t
-ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_http_proxy_vars_t *vars,
+ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_str_t host, in_port_t port,
                              ngx_str_t *frame);
 static void ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc);
-static void
-ngx_http_socks_handshake_done(ngx_http_request_t *r, ngx_http_upstream_t *u);
 
 static ngx_int_t
 ngx_http_socks_host_variable(ngx_http_request_t *r,
@@ -110,6 +118,31 @@ static char *
 ngx_http_socks_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
 
 static void ngx_http_socks_set_vars(ngx_url_t *u, ngx_http_socks_vars_t *v);
+
+
+static ngx_int_t ngx_http_socks_route(ngx_http_request_t *r,
+    ngx_http_upstream_t *u, ngx_http_upstream_srv_conf_t **peer);
+static ngx_int_t ngx_http_socks_connect_peer(ngx_http_request_t *r,
+    ngx_http_upstream_t *u);
+static void ngx_http_socks_start(ngx_http_request_t *r,
+    ngx_http_upstream_t *u, ngx_int_t rc);
+#if (NGX_LINUX)
+static void ngx_http_socks_ack(ngx_http_request_t *r,
+    ngx_http_upstream_t *u, ngx_int_t rc);
+static void ngx_http_socks_update_lowat(ngx_http_request_t *r,
+    ngx_http_upstream_t *u);
+#endif
+
+
+static ngx_http_upstream_transport_t ngx_http_socks_transport = {
+    ngx_http_socks_route,
+    ngx_http_socks_connect_peer,
+    ngx_http_socks_start,
+#if (NGX_LINUX)
+    ngx_http_socks_ack,
+    ngx_http_socks_update_lowat,
+#endif
+};
 
 
 static ngx_command_t ngx_http_socks_commands[] = {
@@ -131,6 +164,12 @@ static ngx_command_t ngx_http_socks_commands[] = {
     {ngx_string("socks_keepalive"),
      NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1, ngx_conf_set_num_slot,
      NGX_HTTP_LOC_CONF_OFFSET, offsetof(ngx_http_socks_loc_conf_t, max_idle), NULL},
+
+#if (NGX_LINUX)
+    {ngx_string("socks_read_lowat"),
+     NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1, ngx_conf_set_size_slot,
+     NGX_HTTP_LOC_CONF_OFFSET, offsetof(ngx_http_socks_loc_conf_t, read_lowat), NULL},
+#endif
 
     ngx_null_command};
 
@@ -193,138 +232,90 @@ ngx_module_t ngx_http_socks_module =
 static ngx_int_t
 ngx_http_socks_handler(ngx_http_request_t *r)
 {
+    ngx_http_socks_ctx_t *ctx;
+    ngx_http_socks_loc_conf_t *conf;
+
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_socks_module);
+    ctx = ngx_pcalloc(r->pool, sizeof(*ctx));
+    if (ctx == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    ctx->conf = conf;
+    ctx->vars = conf->vars;
+    if (conf->proxy_lengths && ngx_http_socks_eval(r, ctx, conf) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    ngx_http_set_ctx(r, ctx, ngx_http_socks_module);
+    ngx_http_upstream_attach_transport(r, &ngx_http_socks_transport);
+    return conf->handler(r);
+}
+
+
+static ngx_int_t
+ngx_http_socks_route(ngx_http_request_t *r, ngx_http_upstream_t *u,
+    ngx_http_upstream_srv_conf_t **peer)
+{
     ngx_int_t rc;
-    ngx_http_upstream_t *u;
-    ngx_http_socks_ctx_t *sctx;
-    ngx_http_proxy_ctx_t *pctx;
-    ngx_http_proxy_loc_conf_t *plcf;
-#if (NGX_HTTP_CACHE)
-    ngx_http_proxy_main_conf_t *pmcf;
-#endif
-    ngx_http_socks_loc_conf_t *slcf;
+    in_port_t port;
+    ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
+    ngx_http_socks_loc_conf_t *conf = ctx->conf;
 
-    if (ngx_http_upstream_create(r) != NGX_OK) {
+    if (!((u->schema.len == 7
+           && ngx_strncasecmp(u->schema.data, (u_char *) "http://", 7) == 0)
+          || (u->schema.len == 8
+              && ngx_strncasecmp(u->schema.data, (u_char *) "https://", 8) == 0)))
+    {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "socks_pass requires an HTTP or HTTPS proxy_pass");
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    sctx = ngx_palloc(r->pool, sizeof(*sctx));
-    if (sctx == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    ngx_memzero(sctx, offsetof(ngx_http_socks_ctx_t, buf));
-    pctx = &sctx->proxy;
-
-#if (nginx_version >= 1029004 && nginx_version < 1031004)
-    /* The HTTP/1.x proxy uses this flag to populate $proxy_internal_host. */
-    pctx->legacy = 1;
-#endif
-
-    ngx_http_set_ctx(r, pctx, ngx_http_proxy_module);
-
-    plcf = ngx_http_get_module_loc_conf(r, ngx_http_proxy_module);
-
-    u = r->upstream;
-
-    if (plcf->proxy_lengths == NULL) {
-        pctx->vars = plcf->vars;
-        u->schema = plcf->vars.schema;
-#if (NGX_HTTP_SSL)
-        u->ssl = plcf->ssl;
-#endif
-    }
-    else {
-        if (ngx_http_socks_proxy_eval(r, pctx, plcf) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    /* Preserve the origin before Nginx resolves and balances the SOCKS peer. */
+    if (u->resolved) {
+        ctx->destination = u->resolved->host;
+        port = u->resolved->port;
+    } else if (*peer) {
+        ctx->destination = (*peer)->host;
+        port = (*peer)->port;
+        if (port == 0) {
+            port = (in_port_t) (u->ssl ? 443 : 80);
         }
+        ctx->connect = conf->connect;
+    } else {
+        return NGX_HTTP_BAD_GATEWAY;
     }
 
-    ngx_http_set_ctx(r, sctx, ngx_http_socks_module);
-    slcf = ngx_http_get_module_loc_conf(r, ngx_http_socks_module);
-    sctx->conf = slcf;
-    sctx->connect = slcf->connect;
-    if (plcf->proxy_lengths) {
-        rc = ngx_http_socks_build_connect(r->pool, &pctx->vars, &sctx->connect);
+    if (ctx->connect.len == 0) {
+        rc = ngx_http_socks_build_connect(r->pool, ctx->destination, port,
+                                          &ctx->connect);
         if (rc != NGX_OK) {
-            return (rc == NGX_DECLINED) ? NGX_HTTP_BAD_GATEWAY
-                                       : NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return rc == NGX_DECLINED ? NGX_HTTP_BAD_GATEWAY
+                                      : NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (u->resolved == NULL) {
+            /* Only a literal proxy_pass has a location-wide CONNECT frame. */
+            conf->connect = ctx->connect;
         }
     }
 
-    if (slcf->proxy_lengths == NULL) {
-        sctx->vars = slcf->vars;
-    }
-    else {
-        if (ngx_http_socks_eval(r, sctx, slcf) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-    }
-
-    u->output.tag = (ngx_buf_tag_t) &ngx_http_socks_module;
-
-    u->conf = &plcf->upstream;
-    sctx->reuse = slcf->max_idle && !slcf->proxy_lengths
-                  && (!u->conf->local || !u->conf->local->value);
+    ctx->reuse = conf->max_idle && !conf->proxy_lengths
+                 && (!u->conf->local || !u->conf->local->value);
 #if (NGX_HTTP_SSL)
     if (u->ssl && ((u->conf->ssl_name && u->conf->ssl_name->lengths)
                    || (u->conf->ssl_certificate && u->conf->ssl_certificate->lengths)
                    || (u->conf->ssl_certificate_key && u->conf->ssl_certificate_key->lengths)))
     {
-        sctx->reuse = 0;
+        ctx->reuse = 0;
     }
 #endif
 
-#if (NGX_HTTP_CACHE)
-    pmcf = ngx_http_get_module_main_conf(r, ngx_http_proxy_module);
-
-    u->caches = &pmcf->caches;
-    u->create_key = ngx_http_socks_proxy_create_key;
-#endif
-
-    u->create_request = ngx_http_proxy_create_request;
-    u->reinit_request = ngx_http_proxy_reinit_request;
-    u->process_header = ngx_http_proxy_process_status_line;
-    u->abort_request = ngx_http_proxy_abort_request;
+    ctx->finalize = u->finalize_request;
     u->finalize_request = ngx_http_socks_finalize_request;
-    r->state = 0;
-
-    if (plcf->redirects) {
-        u->rewrite_redirect = ngx_http_socks_proxy_rewrite_redirect;
-    }
-
-    if (plcf->cookie_domains || plcf->cookie_paths || plcf->cookie_flags) {
-        u->rewrite_cookie = ngx_http_socks_proxy_rewrite_cookie;
-    }
-
-    u->buffering = plcf->upstream.buffering;
-
-    u->pipe = ngx_pcalloc(r->pool, sizeof(ngx_event_pipe_t));
-    if (u->pipe == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    u->pipe->input_filter = ngx_http_proxy_copy_filter;
-    u->pipe->input_ctx = r;
-
-    u->input_filter_init = ngx_http_proxy_input_filter_init;
-    u->input_filter = ngx_http_proxy_non_buffered_copy_filter;
-    u->input_filter_ctx = r;
-
-    u->accel = 1;
-
-    if (!plcf->upstream.request_buffering && plcf->body_values == NULL &&
-        plcf->upstream.pass_request_body &&
-        (!r->headers_in.chunked || plcf->http_version == NGX_HTTP_VERSION_11)) {
-        r->request_body_no_buffering = 1;
-    }
-
-    rc = ngx_http_read_client_request_body(r, ngx_http_socks_upstream_init);
-
-    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        return rc;
-    }
-
-    return NGX_DONE;
+    u->resolved = ctx->resolved;
+    *peer = conf->upstream;
+    return NGX_OK;
 }
 
 
@@ -336,13 +327,11 @@ ngx_http_socks_pass(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_url_t u;
     ngx_uint_t n;
     ngx_http_core_loc_conf_t *clcf;
-    ngx_http_proxy_loc_conf_t *plcf;
     ngx_http_socks_loc_conf_t *slcf = conf;
     ngx_http_script_compile_t sc;
 
-    plcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
-
-    if (plcf->upstream.upstream == NULL && plcf->proxy_lengths == NULL) {
+    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    if (clcf->handler == NULL) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "\"socks_pass\" must be preceded "
                            "by \"proxy_pass\" directive");
@@ -353,8 +342,7 @@ ngx_http_socks_pass(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "is duplicate";
     }
 
-    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-
+    slcf->handler = clcf->handler;
     clcf->handler = ngx_http_socks_handler;
 
     value = cf->args->elts;
@@ -381,7 +369,8 @@ ngx_http_socks_pass(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_OK;
     }
 
-    if (ngx_strncasecmp(url->data, (u_char *) "socks5://",
+    if (url->len > sizeof("socks5://") - 1 &&
+        ngx_strncasecmp(url->data, (u_char *) "socks5://",
                         sizeof("socks5://") - 1) == 0) {
         port = 1080;
     }
@@ -404,31 +393,23 @@ ngx_http_socks_pass(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             colon = ngx_strlchr(u.url.data, at, ':');
             end = u.url.data + u.url.len;
 
-            if (colon) {
-                slcf->username.len = colon - u.url.data;
-                slcf->username.data =
-                    ngx_pstrdup(cf->pool,
-                                &(ngx_str_t){slcf->username.len, u.url.data});
-
-                slcf->password.len = at - colon - 1;
-                slcf->password.data =
-                    ngx_pstrdup(cf->pool,
-                                &(ngx_str_t){slcf->password.len, colon + 1});
-            }
-            else {
-                slcf->username.len = at - u.url.data;
-                slcf->username.data =
-                    ngx_pstrdup(cf->pool,
-                                &(ngx_str_t){slcf->username.len, u.url.data});
+            if (colon == NULL || colon == u.url.data || colon + 1 == at
+                || slcf->username.data || slcf->password.data)
+            {
+                return "invalid or duplicate SOCKS credentials";
             }
 
+            slcf->username.data = u.url.data;
+            slcf->username.len = colon - u.url.data;
+            slcf->password.data = colon + 1;
+            slcf->password.len = at - colon - 1;
             u.url.len = end - at - 1;
             u.url.data = at + 1;
         }
     }
 
     u.default_port = port;
-    u.uri_part = 1;
+    u.uri_part = 0;
     u.no_resolve = 1;
 
     slcf->upstream = ngx_http_upstream_add(cf, &u, 0);
@@ -449,7 +430,6 @@ ngx_http_socks_eval(ngx_http_request_t *r, ngx_http_socks_ctx_t *ctx,
     u_short port;
     ngx_str_t proxy;
     ngx_url_t url;
-    ngx_http_upstream_t *u;
 
     if (ngx_http_script_run(r, &proxy, slcf->proxy_lengths->elts, 0,
                             slcf->proxy_values->elts) == NULL) {
@@ -463,24 +443,22 @@ ngx_http_socks_eval(ngx_http_request_t *r, ngx_http_socks_ctx_t *ctx,
     }
     else {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "invalid URL prefix in \"%V\"", &proxy);
+                      "invalid SOCKS URL prefix");
         return NGX_ERROR;
     }
-
-    u = r->upstream;
 
     ngx_memzero(&url, sizeof(ngx_url_t));
 
     url.url.len = proxy.len - sizeof("socks5://") + 1;
     url.url.data = proxy.data + sizeof("socks5://") - 1;
     url.default_port = port;
-    url.uri_part = 1;
+    url.uri_part = 0;
     url.no_resolve = 1;
 
     if (ngx_parse_url(r->pool, &url) != NGX_OK) {
         if (url.err) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "%s in upstream \"%V\"", url.err, &url.url);
+                          "%s in SOCKS server address", url.err);
         }
 
         return NGX_ERROR;
@@ -488,320 +466,23 @@ ngx_http_socks_eval(ngx_http_request_t *r, ngx_http_socks_ctx_t *ctx,
 
     ngx_http_socks_set_vars(&url, &ctx->vars);
 
-    u->resolved = ngx_pcalloc(r->pool, sizeof(ngx_http_upstream_resolved_t));
-    if (u->resolved == NULL) {
+    ctx->resolved = ngx_pcalloc(r->pool, sizeof(ngx_http_upstream_resolved_t));
+    if (ctx->resolved == NULL) {
         return NGX_ERROR;
     }
 
     if (url.addrs) {
-        u->resolved->sockaddr = url.addrs[0].sockaddr;
-        u->resolved->socklen = url.addrs[0].socklen;
-        u->resolved->name = url.addrs[0].name;
-        u->resolved->naddrs = 1;
+        ctx->resolved->sockaddr = url.addrs[0].sockaddr;
+        ctx->resolved->socklen = url.addrs[0].socklen;
+        ctx->resolved->name = url.addrs[0].name;
+        ctx->resolved->naddrs = 1;
     }
 
-    u->resolved->host = url.host;
-    u->resolved->port = (in_port_t) (url.no_port ? port : url.port);
-    u->resolved->no_port = url.no_port;
+    ctx->resolved->host = url.host;
+    ctx->resolved->port = (in_port_t) (url.no_port ? port : url.port);
+    ctx->resolved->no_port = url.no_port;
 
     return NGX_OK;
-}
-
-
-static void
-ngx_http_socks_upstream_init(ngx_http_request_t *r)
-{
-    ngx_connection_t *c;
-
-    c = r->connection;
-
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                   "http socks init upstream, client timer: %d",
-                   c->read->timer_set);
-
-#if (NGX_HTTP_V2)
-    if (r->stream) {
-        ngx_http_socks_upstream_init_request(r);
-        return;
-    }
-#endif
-
-#if (NGX_HTTP_V3)
-    if (r->http_version == NGX_HTTP_VERSION_30) {
-        ngx_http_socks_upstream_init_request(r);
-        return;
-    }
-#endif
-
-    if (c->read->timer_set) {
-        ngx_del_timer(c->read);
-    }
-
-    if (ngx_event_flags & NGX_USE_CLEAR_EVENT) {
-        if (!c->write->active) {
-            if (ngx_add_event(c->write, NGX_WRITE_EVENT, NGX_CLEAR_EVENT) ==
-                NGX_ERROR) {
-                ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-                return;
-            }
-        }
-    }
-
-    ngx_http_socks_upstream_init_request(r);
-}
-
-
-static void
-ngx_http_socks_upstream_init_request(ngx_http_request_t *r)
-{
-    ngx_str_t *host;
-    ngx_uint_t i;
-    ngx_resolver_ctx_t *ctx, temp;
-    ngx_http_cleanup_t *cln;
-    ngx_http_upstream_t *u;
-    ngx_http_core_loc_conf_t *clcf;
-    ngx_http_upstream_srv_conf_t *uscf, **uscfp;
-    ngx_http_upstream_main_conf_t *umcf;
-
-    if (r->aio) {
-        return;
-    }
-
-    u = r->upstream;
-
-#if (NGX_HTTP_CACHE)
-
-    if (u->conf->cache) {
-        ngx_int_t rc;
-
-        rc = ngx_http_upstream_cache(r, u);
-
-        if (rc == NGX_BUSY) {
-            r->write_event_handler = ngx_http_socks_upstream_init_request;
-            return;
-        }
-
-        r->write_event_handler = ngx_http_request_empty_handler;
-
-        if (rc == NGX_ERROR) {
-            ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        if (rc == NGX_OK) {
-            rc = ngx_http_upstream_cache_send(r, u);
-
-            if (rc == NGX_DONE) {
-                return;
-            }
-
-            if (rc == NGX_HTTP_UPSTREAM_INVALID_HEADER) {
-                rc = NGX_DECLINED;
-                r->cached = 0;
-                u->buffer.start = NULL;
-                u->cache_status = NGX_HTTP_CACHE_MISS;
-                u->request_sent = 1;
-            }
-        }
-
-        if (rc != NGX_DECLINED) {
-            ngx_http_finalize_request(r, rc);
-            return;
-        }
-    }
-
-#endif
-
-    u->store = u->conf->store;
-
-    if (!u->store && !r->post_action && !u->conf->ignore_client_abort) {
-        r->read_event_handler = ngx_http_upstream_rd_check_broken_connection;
-        r->write_event_handler = ngx_http_upstream_wr_check_broken_connection;
-    }
-
-    if (r->request_body) {
-        u->request_bufs = r->request_body->bufs;
-    }
-
-    if (u->create_request(r) != NGX_OK) {
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    if (ngx_http_upstream_set_local(r, u, u->conf->local) != NGX_OK) {
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    if (u->conf->socket_keepalive) {
-        u->peer.so_keepalive = 1;
-    }
-
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
-
-    u->output.alignment = clcf->directio_alignment;
-    u->output.pool = r->pool;
-    u->output.bufs.num = 1;
-    u->output.bufs.size = clcf->client_body_buffer_size;
-
-    if (u->output.output_filter == NULL) {
-        u->output.output_filter = ngx_chain_writer;
-        u->output.filter_ctx = &u->writer;
-    }
-
-    u->writer.pool = r->pool;
-
-    if (r->upstream_states == NULL) {
-        r->upstream_states =
-            ngx_array_create(r->pool, 1, sizeof(ngx_http_upstream_state_t));
-        if (r->upstream_states == NULL) {
-            ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-    }
-    else {
-        u->state = ngx_array_push(r->upstream_states);
-        if (u->state == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        ngx_memzero(u->state, sizeof(ngx_http_upstream_state_t));
-    }
-
-    cln = ngx_http_cleanup_add(r, 0);
-    if (cln == NULL) {
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    cln->handler = ngx_http_upstream_cleanup;
-    cln->data = r;
-    u->cleanup = &cln->handler;
-
-    if (u->resolved == NULL) {
-        ngx_http_socks_ctx_t *sctx;
-
-        sctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
-        uscf = sctx->conf->upstream;
-    }
-    else {
-#if (NGX_HTTP_SSL)
-        u->ssl_name = u->resolved->host;
-#endif
-
-        host = &u->resolved->host;
-
-        umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
-
-        uscfp = umcf->upstreams.elts;
-
-        for (i = 0; i < umcf->upstreams.nelts; i++) {
-            uscf = uscfp[i];
-
-            if (uscf->host.len == host->len &&
-                ((uscf->port == 0 && u->resolved->no_port) ||
-                 uscf->port == u->resolved->port) &&
-                ngx_strncasecmp(uscf->host.data, host->data, host->len) == 0) {
-                goto found;
-            }
-        }
-
-        if (u->resolved->sockaddr) {
-            if (u->resolved->port == 0 &&
-                u->resolved->sockaddr->sa_family != AF_UNIX) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "no port in upstream \"%V\"", host);
-                ngx_http_upstream_finalize_request(
-                    r, u, NGX_HTTP_INTERNAL_SERVER_ERROR);
-                return;
-            }
-
-            if (ngx_http_upstream_create_round_robin_peer(r, u->resolved) !=
-                NGX_OK) {
-                ngx_http_upstream_finalize_request(
-                    r, u, NGX_HTTP_INTERNAL_SERVER_ERROR);
-                return;
-            }
-
-            ngx_http_socks_upstream_connect(r, u);
-
-            return;
-        }
-
-        if (u->resolved->port == 0) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "no port in upstream \"%V\"", host);
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        temp.name = *host;
-
-        ctx = ngx_resolve_start(clcf->resolver, &temp);
-        if (ctx == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        if (ctx == NGX_NO_RESOLVER) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "no resolver defined to resolve %V", host);
-
-            ngx_http_upstream_finalize_request(r, u, NGX_HTTP_BAD_GATEWAY);
-            return;
-        }
-
-        ctx->name = *host;
-        ctx->handler = ngx_http_upstream_resolve_handler;
-        ctx->data = r;
-        ctx->timeout = clcf->resolver_timeout;
-
-        u->resolved->ctx = ctx;
-
-        if (ngx_resolve_name(ctx) != NGX_OK) {
-            u->resolved->ctx = NULL;
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        return;
-    }
-
-found:
-
-    if (uscf == NULL) {
-        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
-                      "no upstream configuration");
-        ngx_http_upstream_finalize_request(r, u,
-                                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    u->upstream = uscf;
-
-#if (NGX_HTTP_SSL)
-    u->ssl_name = uscf->host;
-#endif
-
-    if (uscf->peer.init(r, uscf) != NGX_OK) {
-        ngx_http_upstream_finalize_request(r, u,
-                                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    u->peer.start_time = ngx_current_msec;
-
-    if (u->conf->next_upstream_tries &&
-        u->peer.tries > u->conf->next_upstream_tries) {
-        u->peer.tries = u->conf->next_upstream_tries;
-    }
-
-    ngx_http_socks_upstream_connect(r, u);
 }
 
 
@@ -831,6 +512,7 @@ ngx_http_socks_remove_idle(ngx_http_socks_tunnel_t *t)
 
     ngx_queue_remove(&t->queue);
     t->conf->idle--;
+    t->conf->reserved -= t->reserved;
     ngx_reusable_connection(c, 0);
     if (c->read->timer_set) {
         ngx_del_timer(c->read);
@@ -866,6 +548,69 @@ ngx_http_socks_idle_write(ngx_event_t *ev)
 }
 
 
+#if (NGX_LINUX)
+
+static void
+ngx_http_socks_ack(ngx_http_request_t *r, ngx_http_upstream_t *u, ngx_int_t rc)
+{
+#if defined TCP_QUICKACK
+    ngx_connection_t *c = u->peer.connection;
+
+    /* A small second segment can wait for a delayed ACK at the relay. */
+    if (!c->read->ready && u->buffer.last < u->buffer.end
+        && (rc == NGX_AGAIN
+            || (rc == NGX_OK && !r->header_only
+                && u->headers_in.content_length_n > u->buffer.last - u->buffer.pos)))
+    {
+        int quickack = 1;
+        (void) setsockopt(c->fd, IPPROTO_TCP, TCP_QUICKACK,
+                          &quickack, sizeof(quickack));
+    }
+#endif
+}
+
+
+static void
+ngx_http_socks_update_lowat(ngx_http_request_t *r, ngx_http_upstream_t *u)
+{
+    int value;
+    off_t remaining;
+    ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
+
+    if (ctx->lowat_disabled || ctx->conf->read_lowat <= 1 || u->ssl
+        || u->headers_in.content_length_n < 1024 * 1024
+        || u->headers_in.chunked || u->pipe->limit_rate) {
+        return;
+    }
+
+    /* read_length includes preread bytes and the unfinished pipe buffer. */
+    remaining = u->headers_in.content_length_n - u->pipe->read_length;
+    value = (int) ctx->conf->read_lowat;
+    if (remaining <= 2 * value) {
+        ctx->lowat_disabled = 1;
+        if (!ctx->lowat_active) {
+            return;
+        }
+        value = 1;
+    } else if (ctx->lowat_active) {
+        return;
+    }
+
+    if (setsockopt(u->peer.connection->fd, SOL_SOCKET, SO_RCVLOWAT,
+                   &value, sizeof(value)) == -1)
+    {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, ngx_socket_errno,
+                      "setsockopt(SO_RCVLOWAT, %d) failed", value);
+        ctx->lowat_disabled = 1;
+        return;
+    }
+
+    ctx->lowat_active = (value > 1);
+}
+
+#endif
+
+
 static void
 ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
@@ -874,9 +619,21 @@ ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
     ngx_http_socks_loc_conf_t *conf;
     ngx_http_socks_tunnel_t *t, *old;
+    ngx_uint_t capacity;
+    ngx_msec_t timeout = 60000;
+    ngx_uint_t keepalive = u->keepalive;
 
-    if (rc != NGX_OK || !u->keepalive || !u->request_body_sent || u->upgrade
-        || ctx == NULL || !ctx->reuse || ctx->state != socks_done
+    /* The generic peer cache only keys on the proxy address. */
+    u->keepalive = 0;
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->finalize(r, rc);
+    if (rc != NGX_OK || !keepalive || !u->request_body_sent || u->upgrade
+        || !ctx->reuse || ctx->state != socks_done
+#if (NGX_LINUX)
+        || ctx->lowat_active
+#endif
         || c == NULL || !u->peer.sockaddr || c->close || c->error
         || c->read->eof || c->read->error || c->read->timedout
         || c->write->error || c->write->timedout
@@ -893,25 +650,43 @@ ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     conf = ctx->conf;
     t = ctx->tunnel;
     if (t == NULL) {
-        /* The destination must outlive the request, including variable URLs. */
-        t = ngx_palloc(c->pool, sizeof(*t) + ctx->connect.len);
+        /* Static frames live in the configuration pool. Copy variable targets. */
+        size_t extra = conf->connect.len ? 0 : ctx->connect.len;
+
+        t = ngx_palloc(c->pool, sizeof(*t) + extra);
         if (t == NULL) {
             return;
         }
         t->conf = conf;
         t->connection = c;
-        t->connect.len = ctx->connect.len;
-        t->connect.data = (u_char *) (t + 1);
-        ngx_memcpy(t->connect.data, ctx->connect.data, ctx->connect.len);
+        t->connect = ctx->connect;
+        if (extra) {
+            t->connect.data = (u_char *) (t + 1);
+            ngx_memcpy(t->connect.data, ctx->connect.data, extra);
+        }
         t->socklen = u->peer.socklen;
         ngx_memcpy(&t->sockaddr, u->peer.sockaddr, t->socklen);
     }
 
-    if (conf->idle == conf->max_idle) {
+    capacity = conf->max_idle;
+    if (capacity == NGX_CONF_UNSET_UINT) {
+        /* Absorb bursts without holding peak capacity for a full minute. */
+        capacity = ngx_min(ngx_cycle->connection_n / 8, NGX_HTTP_SOCKS_IDLE_CEILING);
+        capacity = ngx_max(capacity, NGX_HTTP_SOCKS_IDLE_RESERVE);
+    }
+
+    if (conf->idle >= capacity) {
         old = ngx_queue_data(ngx_queue_last(&conf->cache),
                              ngx_http_socks_tunnel_t, queue);
         ngx_http_socks_remove_idle(old);
         ngx_http_socks_close(old->connection);
+    }
+
+    t->reserved = (conf->max_idle != NGX_CONF_UNSET_UINT
+                   || conf->reserved < NGX_HTTP_SOCKS_IDLE_RESERVE);
+    conf->reserved += t->reserved;
+    if (!t->reserved) {
+        timeout = 1000;
     }
 
     ngx_queue_insert_head(&conf->cache, &t->queue);
@@ -926,7 +701,7 @@ ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     if (c->write->timer_set) {
         ngx_del_timer(c->write);
     }
-    ngx_add_timer(c->read, 60000);
+    ngx_add_timer(c->read, timeout);
     ngx_reusable_connection(c, 1);
 
     if (c->read->ready) {
@@ -936,14 +711,23 @@ ngx_http_socks_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 
 
 static ngx_int_t
-ngx_http_socks_connect_peer(ngx_http_socks_ctx_t *ctx, ngx_http_upstream_t *u)
+ngx_http_socks_connect_peer(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
+    ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
     ngx_int_t rc;
     ngx_queue_t *q, *cache;
     ngx_connection_t *c;
     ngx_http_socks_tunnel_t *t;
     ngx_peer_connection_t *pc = &u->peer;
     ngx_event_get_peer_pt get = pc->get;
+
+    ctx->state = socks_auth;
+    ctx->offset = 0;
+    ctx->tunnel = NULL;
+#if (NGX_LINUX)
+    ctx->lowat_active = 0;
+    ctx->lowat_disabled = 0;
+#endif
 
     /* Select the proxy peer before looking for a matching tunnel. */
     rc = get(pc, pc->data);
@@ -953,7 +737,7 @@ ngx_http_socks_connect_peer(ngx_http_socks_ctx_t *ctx, ngx_http_upstream_t *u)
         pc->connection = NULL;
         pc->cached = 0;
     } else if (rc != NGX_OK) {
-        return rc;
+        return rc == NGX_DONE ? NGX_ERROR : rc;
     }
 
     cache = &ctx->conf->cache;
@@ -965,8 +749,10 @@ ngx_http_socks_connect_peer(ngx_http_socks_ctx_t *ctx, ngx_http_upstream_t *u)
             c = t->connection;
             if (t->socklen != pc->socklen
                 || ngx_memcmp(&t->sockaddr, pc->sockaddr, pc->socklen)
-                || t->connect.len != ctx->connect.len
-                || ngx_memcmp(t->connect.data, ctx->connect.data, ctx->connect.len))
+                || (t->connect.data != ctx->connect.data
+                    && (t->connect.len != ctx->connect.len
+                        || ngx_memcmp(t->connect.data, ctx->connect.data,
+                                      ctx->connect.len))))
             {
                 continue;
             }
@@ -993,141 +779,55 @@ ngx_http_socks_connect_peer(ngx_http_socks_ctx_t *ctx, ngx_http_upstream_t *u)
 }
 
 
-static void
-ngx_http_socks_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
+#if (NGX_HTTP_SSL)
+
+/* A peer can serve many origins. Its TLS session cache is not origin keyed. */
+static ngx_int_t
+ngx_http_socks_set_session(ngx_peer_connection_t *pc, void *data)
 {
-    ngx_int_t rc;
-    ngx_connection_t *c;
-    ngx_http_core_loc_conf_t *clcf;
-    ngx_http_socks_ctx_t *ctx;
+    return NGX_OK;
+}
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
-    ctx->state = socks_auth;
-    ctx->offset = 0;
-    ctx->tunnel = NULL;
 
-    r->connection->log->action = "connecting to upstream";
+static void
+ngx_http_socks_save_session(ngx_peer_connection_t *pc, void *data)
+{
+}
 
-    if (u->state && u->state->response_time == (ngx_msec_t) -1) {
-        u->state->response_time = ngx_current_msec - u->start_time;
+#endif
+
+
+static void
+ngx_http_socks_start(ngx_http_request_t *r, ngx_http_upstream_t *u, ngx_int_t rc)
+{
+    ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
+    ngx_connection_t *c = u->peer.connection;
+
+#if (NGX_HTTP_SSL)
+    if (u->ssl) {
+        u->ssl_name = ctx->destination;
+        u->peer.set_session = ngx_http_socks_set_session;
+        u->peer.save_session = ngx_http_socks_save_session;
     }
-
-    u->state = ngx_array_push(r->upstream_states);
-    if (u->state == NULL) {
-        ngx_http_upstream_finalize_request(r, u,
-                                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    ngx_memzero(u->state, sizeof(ngx_http_upstream_state_t));
-
-    u->start_time = ngx_current_msec;
-
-    u->state->response_time = (ngx_msec_t) -1;
-    u->state->connect_time = (ngx_msec_t) -1;
-    u->state->header_time = (ngx_msec_t) -1;
-
-    rc = ngx_http_socks_connect_peer(ctx, u);
-
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http socks upstream connect: %i", rc);
-
-    if (rc == NGX_ERROR) {
-        ngx_http_upstream_finalize_request(r, u,
-                                           NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return;
-    }
-
-    u->state->peer = u->peer.name;
-
-    if (rc == NGX_BUSY) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "no live upstreams");
-        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_NOLIVE);
-        return;
-    }
-
-    if (rc == NGX_DECLINED) {
-        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-        return;
-    }
-
-    c = u->peer.connection;
-
-    c->requests++;
-
-    c->data = r;
-
-    c->write->handler = ngx_http_upstream_handler;
-    c->read->handler = ngx_http_upstream_handler;
-
-    u->write_event_handler = ngx_http_socks_upstream_handler;
-    u->read_event_handler = ngx_http_socks_upstream_handler;
-
-    c->sendfile &= r->connection->sendfile;
-    u->output.sendfile = c->sendfile;
-
-    if (r->connection->tcp_nopush == NGX_TCP_NOPUSH_DISABLED) {
-        c->tcp_nopush = NGX_TCP_NOPUSH_DISABLED;
-    }
-
-    if (c->pool == NULL) {
-        c->pool = ngx_create_pool(128, r->connection->log);
-        if (c->pool == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-    }
-
-    c->log = r->connection->log;
-    c->pool->log = c->log;
-    c->read->log = c->log;
-    c->write->log = c->log;
-
-    u->writer.out = NULL;
-    u->writer.last = &u->writer.out;
-    u->writer.connection = c;
-
-    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
-    u->writer.limit = clcf->sendfile_max_chunk;
-
-    if (u->request_sent) {
-        if (ngx_http_upstream_reinit(r, u) != NGX_OK) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-    }
-
-    if (r->request_body && r->request_body->buf && r->request_body->temp_file &&
-        r == r->main) {
-        u->output.free = ngx_alloc_chain_link(r->pool);
-        if (u->output.free == NULL) {
-            ngx_http_upstream_finalize_request(r, u,
-                                               NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return;
-        }
-
-        u->output.free->buf = r->request_body->buf;
-        u->output.free->next = NULL;
-        u->output.allocated = 1;
-
-        r->request_body->buf->pos = r->request_body->buf->start;
-        r->request_body->buf->last = r->request_body->buf->start;
-        r->request_body->buf->tag = u->output.tag;
-    }
-
-    u->request_sent = 0;
-    u->request_body_sent = 0;
-    u->request_body_blocked = 0;
+#endif
 
     if (ctx->tunnel) {
         ctx->state = socks_done;
-        ngx_http_socks_handshake_done(r, u);
+        ngx_http_upstream_resume_transport(r, u, NGX_OK);
         return;
     }
 
-    /* One deadline covers TCP connection and SOCKS negotiation. */
+    if (ctx->buf == NULL) {
+        ctx->buf = ngx_pnalloc(r->pool, NGX_HTTP_SOCKS_MAX_RESPONSE_LEN);
+        if (ctx->buf == NULL) {
+            ngx_http_upstream_resume_transport(r, u, NGX_HTTP_INTERNAL_SERVER_ERROR);
+            return;
+        }
+    }
+
+    r->connection->log->action = "negotiating SOCKS5 tunnel";
+    u->read_event_handler = ngx_http_socks_upstream_handler;
+    u->write_event_handler = ngx_http_socks_upstream_handler;
     ngx_add_timer(c->write, u->conf->connect_timeout);
     if (rc != NGX_AGAIN) {
         ngx_http_socks_upstream_handler(r, u);
@@ -1136,11 +836,9 @@ ngx_http_socks_upstream_connect(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
 
 static ngx_int_t
-ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_http_proxy_vars_t *vars,
+ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_str_t host, in_port_t port,
                              ngx_str_t *frame)
 {
-    ngx_str_t host = vars->host_header;
-    ngx_int_t port;
     in_addr_t inaddr;
     u_char *p, *addr, type;
     size_t len;
@@ -1148,15 +846,7 @@ ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_http_proxy_vars_t *vars,
     u_char addr6[16];
 #endif
 
-    /* A non-default port is part of Host, but a separate field in CONNECT. */
-    if (host.len > vars->port.len
-        && vars->port.data == host.data + host.len - vars->port.len)
-    {
-        host.len -= vars->port.len + 1;
-    }
-
-    port = ngx_atoi(vars->port.data, vars->port.len);
-    if (host.len == 0 || host.len > 255 || port <= 0 || port > 65535) {
+    if (host.len == 0 || host.len > 255 || port == 0) {
         return NGX_DECLINED;
     }
 
@@ -1180,7 +870,7 @@ ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_http_proxy_vars_t *vars,
     }
 
     frame->len = 6 + len + (type == NGX_HTTP_SOCKS_ADDR_DOMAIN_NAME);
-    p = ngx_pnalloc(pool, frame->len);
+    p = frame->data ? frame->data : ngx_pnalloc(pool, frame->len);
     if (p == NULL) {
         return NGX_ERROR;
     }
@@ -1200,68 +890,134 @@ ngx_http_socks_build_connect(ngx_pool_t *pool, ngx_http_proxy_vars_t *vars,
 }
 
 
+
+static ngx_int_t
+ngx_http_socks_reply(ngx_http_socks_ctx_t *ctx, ngx_log_t *log)
+{
+    u_char *reply = ctx->buf;
+    ngx_uint_t code;
+
+    switch (ctx->state) {
+    case socks_auth_response:
+        if (reply[0] != NGX_HTTP_SOCKS_VERSION
+            || reply[1] != ctx->conf->greeting.data[2])
+        {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                          "SOCKS authentication method rejected: %d", reply[1]);
+            return NGX_ERROR;
+        }
+        ctx->state = ctx->conf->auth.len ? socks_userpass : socks_connect;
+        return NGX_OK;
+
+    case socks_userpass_response:
+        if (reply[0] != NGX_HTTP_SOCKS_AUTH_SUBNEG_VERSION || reply[1]) {
+            ngx_log_error(NGX_LOG_ERR, log, 0, "SOCKS authentication failed");
+            return NGX_ERROR;
+        }
+        ctx->state = socks_connect;
+        return NGX_OK;
+
+    case socks_connect_response:
+        if (ctx->response_len > 5) {
+            ctx->state = socks_done;
+            return NGX_OK;
+        }
+        if (reply[0] != NGX_HTTP_SOCKS_VERSION || reply[2] != 0) {
+            break;
+        }
+        if (reply[1]) {
+            code = reply[1];
+            if (code >= sizeof(ngx_http_socks_errors) / sizeof(char *)) {
+                code = 0;
+            }
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                          "SOCKS CONNECT failed: %s", ngx_http_socks_errors[code]);
+            return NGX_ERROR;
+        }
+
+        /* Read exactly BND.ADDR and BND.PORT, leaving tunneled data intact. */
+        switch (reply[3]) {
+        case NGX_HTTP_SOCKS_ADDR_IPv4:
+            ctx->response_len = 10;
+            return NGX_AGAIN;
+        case NGX_HTTP_SOCKS_ADDR_IPv6:
+            ctx->response_len = 22;
+            return NGX_AGAIN;
+        case NGX_HTTP_SOCKS_ADDR_DOMAIN_NAME:
+            if (reply[4]) {
+                ctx->response_len = 7 + reply[4];
+                return NGX_AGAIN;
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, log, 0, "invalid SOCKS handshake response");
+    return NGX_ERROR;
+}
+
+
 static void
 ngx_http_socks_upstream_handler(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
     ssize_t n;
-    ngx_str_t *frame;
+    ngx_int_t rc;
+    ngx_str_t *out;
     ngx_connection_t *c = u->peer.connection;
     ngx_http_socks_ctx_t *ctx = ngx_http_get_module_ctx(r, ngx_http_socks_module);
-    ngx_http_socks_loc_conf_t *conf = ctx->conf;
 
     if (c->write->timedout || c->read->timedout) {
-        ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_TIMEOUT);
+        ngx_http_upstream_resume_transport(r, u, NGX_ETIMEDOUT);
         return;
     }
 
     for (;;) {
         switch (ctx->state) {
         case socks_auth:
-            frame = &conf->greeting;
+            out = &ctx->conf->greeting;
             break;
         case socks_userpass:
-            frame = &conf->auth;
+            out = &ctx->conf->auth;
             break;
         case socks_connect:
-            frame = &ctx->connect;
+            out = &ctx->connect;
             break;
         default:
-            frame = NULL;
-            break;
+            out = NULL;
         }
 
-        if (frame) {
-            n = c->send(c, frame->data + ctx->offset, frame->len - ctx->offset);
-            if (n == NGX_ERROR) {
-                goto failed;
-            }
+        if (out) {
+            n = c->send(c, out->data + ctx->offset, out->len - ctx->offset);
             if (n == NGX_AGAIN) {
                 if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
                     goto failed;
                 }
                 return;
             }
-            if (n == 0) {
+            if (n <= 0) {
                 goto failed;
             }
             ctx->offset += n;
-            if (ctx->offset < frame->len) {
+            if (ctx->offset < out->len) {
                 continue;
             }
 
+            if ((ngx_event_flags & NGX_USE_LEVEL_EVENT)
+                && ngx_handle_write_event(c->write, 0) != NGX_OK)
+            {
+                goto failed;
+            }
             ctx->offset = 0;
             ctx->response_len = (ctx->state == socks_connect) ? 5 : 2;
             ctx->state++;
         }
 
-        if (!c->read->ready) {
-            if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
-                goto failed;
-            }
-            return;
-        }
-
-        n = c->recv(c, ctx->buf + ctx->offset, ctx->response_len - ctx->offset);
+        n = c->read->ready
+            ? c->recv(c, ctx->buf + ctx->offset, ctx->response_len - ctx->offset)
+            : NGX_AGAIN;
         if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
                 goto failed;
@@ -1272,136 +1028,30 @@ ngx_http_socks_upstream_handler(ngx_http_request_t *r, ngx_http_upstream_t *u)
             goto failed;
         }
         ctx->offset += n;
-        if (ctx->offset < ctx->response_len) {
+        if (ctx->offset != ctx->response_len) {
             continue;
         }
 
-        switch (ctx->state) {
-        case socks_auth_response:
-            if (ctx->buf[0] != NGX_HTTP_SOCKS_VERSION) {
-                goto invalid;
-            }
-            if (ctx->buf[1] == NGX_HTTP_SOCKS_AUTH_NO_AUTHENTICATION) {
-                ctx->state = socks_connect;
-            } else if (ctx->buf[1] == NGX_HTTP_SOCKS_AUTH_USERNAME_PASSWORD
-                       && conf->auth.len)
-            {
-                ctx->state = socks_userpass;
-            } else {
-                ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                              "SOCKS authentication method rejected: %d", ctx->buf[1]);
-                goto rejected;
-            }
-            break;
-
-        case socks_userpass_response:
-            if (ctx->buf[0] != NGX_HTTP_SOCKS_AUTH_SUBNEG_VERSION
-                || ctx->buf[1] != 0)
-            {
-                ngx_log_error(NGX_LOG_ERR, c->log, 0, "SOCKS authentication failed");
-                goto rejected;
-            }
-            ctx->state = socks_connect;
-            break;
-
-        case socks_connect_response:
-            if (ctx->response_len == 5) {
-                if (ctx->buf[0] != NGX_HTTP_SOCKS_VERSION || ctx->buf[2] != 0) {
-                    goto invalid;
-                }
-                if (ctx->buf[1] != 0) {
-                    ngx_uint_t code = ctx->buf[1];
-                    if (code >= sizeof(ngx_http_socks_errors) / sizeof(char *)) {
-                        code = 0;
-                    }
-                    ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                                  "SOCKS CONNECT failed: %s", ngx_http_socks_errors[code]);
-                    goto rejected;
-                }
-                switch (ctx->buf[3]) {
-                case NGX_HTTP_SOCKS_ADDR_IPv4:
-                    ctx->response_len = 10;
-                    break;
-                case NGX_HTTP_SOCKS_ADDR_IPv6:
-                    ctx->response_len = 22;
-                    break;
-                case NGX_HTTP_SOCKS_ADDR_DOMAIN_NAME:
-                    ctx->response_len = 7 + ctx->buf[4];
-                    break;
-                default:
-                    goto invalid;
-                }
-                continue;
-            }
-
+        rc = ngx_http_socks_reply(ctx, c->log);
+        if (rc == NGX_AGAIN) {
+            continue;
+        }
+        if (rc == NGX_ERROR) {
+            ngx_http_upstream_resume_transport(r, u, NGX_HTTP_BAD_GATEWAY);
+            return;
+        }
+        if (ctx->state == socks_done) {
             if (c->write->timer_set) {
                 ngx_del_timer(c->write);
             }
-            ctx->state = socks_done;
-            ngx_http_socks_handshake_done(r, u);
+            ngx_http_upstream_resume_transport(r, u, NGX_OK);
             return;
-
-        default:
-            goto invalid;
         }
-
         ctx->offset = 0;
     }
 
 failed:
-    ngx_http_upstream_next(r, u, NGX_HTTP_UPSTREAM_FT_ERROR);
-    return;
-
-invalid:
-    ngx_log_error(NGX_LOG_ERR, c->log, 0, "invalid SOCKS handshake response");
-rejected:
-    ngx_http_upstream_finalize_request(r, u, NGX_HTTP_BAD_GATEWAY);
-}
-
-
-static void
-ngx_http_socks_handshake_done(ngx_http_request_t *r, ngx_http_upstream_t *u)
-{
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, u->peer.connection->log, 0,
-                   "http socks handshake done");
-
-#if (NGX_HTTP_SSL)
-
-    if (u->ssl && u->peer.connection->ssl == NULL) {
-        ngx_connection_t *c;
-        ngx_http_proxy_ctx_t *pctx;
-
-        c = u->peer.connection;
-        pctx = ngx_http_get_module_ctx(r, ngx_http_proxy_module);
-
-        /*
-         * Override ssl_name with the target hostname so that TLS SNI
-         * and certificate verification use the correct name, not the
-         * SOCKS proxy hostname.
-         */
-        if (pctx != NULL && pctx->vars.host_header.len) {
-            u->ssl_name = pctx->vars.host_header;
-        }
-
-        /*
-         * Set upstream event handlers before SSL init, because the
-         * async SSL handshake completion path calls
-         * ngx_http_upstream_send_request() which expects the standard
-         * read/write event handlers to be in place.
-         */
-        u->write_event_handler = ngx_http_upstream_send_request_handler;
-        u->read_event_handler = ngx_http_upstream_process_header;
-
-        ngx_http_upstream_ssl_init_connection(r, u, c);
-        return;
-    }
-
-#endif
-
-    u->write_event_handler = ngx_http_upstream_send_request_handler;
-    u->read_event_handler = ngx_http_upstream_process_header;
-
-    ngx_http_upstream_send_request(r, u, 1);
+    ngx_http_upstream_resume_transport(r, u, NGX_ERROR);
 }
 
 
@@ -1481,6 +1131,9 @@ ngx_http_socks_create_loc_conf(ngx_conf_t *cf)
     }
 
     conf->max_idle = NGX_CONF_UNSET_UINT;
+#if (NGX_LINUX)
+    conf->read_lowat = NGX_CONF_UNSET_SIZE;
+#endif
     ngx_queue_init(&conf->cache);
     return conf;
 }
@@ -1490,15 +1143,14 @@ ngx_http_socks_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
     ngx_http_socks_loc_conf_t *prev = parent;
     ngx_http_socks_loc_conf_t *conf = child;
-    ngx_http_proxy_loc_conf_t *plcf;
     u_char *p;
     static u_char plain[] = { NGX_HTTP_SOCKS_VERSION, 1,
                               NGX_HTTP_SOCKS_AUTH_NO_AUTHENTICATION };
-    static u_char auth[] = { NGX_HTTP_SOCKS_VERSION, 2,
-                             NGX_HTTP_SOCKS_AUTH_NO_AUTHENTICATION,
+    static u_char auth[] = { NGX_HTTP_SOCKS_VERSION, 1,
                              NGX_HTTP_SOCKS_AUTH_USERNAME_PASSWORD };
 
     if (conf->proxy_lengths == NULL && conf->upstream == NULL) {
+        conf->handler = prev->handler;
         conf->upstream = prev->upstream;
         conf->vars = prev->vars;
         conf->proxy_lengths = prev->proxy_lengths;
@@ -1507,17 +1159,28 @@ ngx_http_socks_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_str_value(conf->username, prev->username, "");
     ngx_conf_merge_str_value(conf->password, prev->password, "");
-    ngx_conf_merge_uint_value(conf->max_idle, prev->max_idle, 32);
+    if (conf->max_idle == NGX_CONF_UNSET_UINT) {
+        conf->max_idle = prev->max_idle;
+    }
+
+#if (NGX_LINUX)
+    ngx_conf_merge_size_value(conf->read_lowat, prev->read_lowat, 0);
+    if (conf->read_lowat > 65536) {
+        return "socks_read_lowat must not exceed 64k";
+    }
+#endif
 
     if (conf->upstream == NULL && conf->proxy_lengths == NULL) {
         return NGX_CONF_OK;
     }
 
-    plcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
-    if (plcf->proxy_lengths == NULL && plcf->vars.host_header.len
-        && ngx_http_socks_build_connect(cf->pool, &plcf->vars, &conf->connect) != NGX_OK)
-    {
-        return "invalid SOCKS destination";
+    conf->connect.data = ngx_pnalloc(cf->pool, NGX_HTTP_SOCKS_MAX_RESPONSE_LEN);
+    if (conf->connect.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    if ((conf->username.len == 0) != (conf->password.len == 0)) {
+        return "SOCKS username and password must be configured together";
     }
 
     if (conf->username.len > 255 || conf->password.len > 255) {
@@ -1566,5 +1229,4 @@ ngx_http_socks_set_vars(ngx_url_t *u, ngx_http_socks_vars_t *v)
         ngx_str_set(&v->host, "localhost");
         ngx_str_null(&v->port);
     }
-
 }
