@@ -176,7 +176,7 @@ def enter_confirmed_action(session, key, value, yes=True):
 def check_help_return(session, help_key, return_key):
     start = len(session.output)
     session.write(help_key)
-    session.wait_for("HoneyPot 操作帮助", start=start)
+    session.wait_for("Esc / q / ? 返回", start=start)
     start = len(session.output)
     session.write(return_key)
     session.wait_for("1 封禁与白名单", start=start)
@@ -292,7 +292,8 @@ def main():
         session.wait_for("HoneyPot")
         start = len(session.output)
         session.write("?")
-        first_page = session.wait_for("HoneyPot 操作帮助", start=start)
+        first_page = session.wait_for("Esc / q / ? 返回", start=start)
+        assert "HoneyPot 操作帮助" in first_page, first_page
         assert "浏览与查询" in first_page, first_page
         assert "y 确认操作" not in first_page, first_page
         start = len(session.output)
