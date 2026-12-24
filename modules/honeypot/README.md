@@ -165,7 +165,45 @@ honeypot_client_ip $http_x_real_ip;
 
 ## 管理
 
-直接运行 `honeypotctl` 可查看状态，使用 `honeypotctl --help` 查看命令。自动封禁占用表示已使用的自动记录槽位和总容量。过期记录在回收前仍可能占用槽位。变更次数统计共享表的更新，包括记录的添加、刷新和移除。
+在交互终端中运行 `honeypotctl` 或 `honeypotctl tui` 打开管理界面。标准输入或输出经过重定向时，无参数运行会输出 `status`。使用 `honeypotctl --help` 查看命令。自动封禁占用表示已使用的自动记录槽位和总容量。过期记录在回收前仍可能占用槽位。变更次数统计共享表的更新，包括记录的添加、刷新和移除。
+
+| 按键 | 操作 |
+|---|---|
+| `?` / `F1` | 打开操作帮助，按方向键滚动、PgUp/PgDn 翻页，Esc 或 q 返回 |
+| `1` / `2` / `3` / `4` | 查看封禁与白名单、威胁统计、Nginx 状态、TCP 连接 |
+| ↑ ↓ / ← → | 选择记录、翻页 |
+| `/` / `h` | 搜索地址或端口、在统计页切换 1 小时、24 小时和 7 天 |
+| `b` / `a` / `i` | 封禁、加入白名单、查询 IP。直接回车使用所选 IP。封禁和白名单可在 IP 后加空格和有效秒数 |
+| `u` / `X` | 移除所选记录、解除全部封禁。全部解封需输入 `YES`，保留白名单 |
+| `p` / `R` / `x` | 暂停拦截、恢复拦截、关闭所选 TCP 连接 |
+| `r` / `q` | 刷新、退出。空闲时每 10 秒刷新 |
+
+### 统计和连接管理
+
+```text
+honeypotctl stats 24 --json
+honeypotctl nginx
+honeypotctl connections --json
+honeypotctl close <连接列表中的完整 ID>
+honeypotctl pause 300
+honeypotctl pause-status
+honeypotctl resume
+```
+
+`stats`、`nginx` 和 `connections` 均可加 `--json`。统计时段可选 1、24（默认）、168 小时。共享表显示实时占用，分类汇总取自 SQLite，规则趋势按 5 分钟采样。连接列表取自当前网络命名空间，最多列出 200 条已建立的 TCP 连接。关闭前重新检查连接 ID，宿主机服务再核实套接字归属。
+
+安装时需将 `terminal.py` 和 `dashboard/collectors.py` 放在相对于 `main.rs` 的原位置，编译时会嵌入二进制文件。终端界面、统计和连接命令使用本机 `/usr/bin/python3`，交互需要 curses 和 UTF-8 终端。原有 CLI、暂停和恢复命令直接运行。宿主机客户端使用宿主机路径，访问权限由本地文件和 Unix 套接字权限控制。Web 控制台继续使用 mTLS。
+
+| 环境变量 | 用途 |
+|---|---|
+| `HP_METRICS` | Nginx 的 `honeypot_metrics` 文件，默认使用共享表同目录的 `metrics` |
+| `HP_STUB_STATUS` | 默认读取 `http://127.0.0.1:9081/status` |
+| `HP_TCP_PORTS` | 默认 `80,443` |
+| `HP_MMDB` | 可选城市数据库路径，需安装 Python 的 `maxminddb` |
+| `HP_PAUSE_FILE` | 指向 Nginx 配置的 4 字节暂停文件。暂停时长可选 300、900、1800、3600 秒 |
+| `HP_CLOSE_SOCKET` | 默认 `/run/hp-connection/control.sock`，需启用[连接管理服务](dashboard/README.md) |
+
+### 封禁记录
 
 `list` 仅列出有效记录，时间均为 UTC。最近活动表示该记录上次更新时间。永久表示没有设置到期时间，自动封禁仍可在容量不足时被淘汰。可同步表示该地址符合宿主机防火墙的同步条件，实际同步还需启用防火墙服务。
 

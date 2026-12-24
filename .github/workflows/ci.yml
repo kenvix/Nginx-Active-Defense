@@ -61,6 +61,11 @@ jobs:
         run: python3 modules/honeypot/tests/dashboard_admin.py nginx-src
       - name: Check honeypotctl tables and raw output
         run: python3 modules/honeypot/tests/cli_output.py nginx-src
+      - name: Check terminal controls and connection management
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python3 modules/honeypot/tests/tui.py
+          python3 modules/honeypot/tests/ctl_connection.py
       - name: Check HoneyPot rules and sparse persistence
         run: |
           python3 modules/honeypot/tests/rules.py nginx-src

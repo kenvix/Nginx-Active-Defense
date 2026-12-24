@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 static volatile sig_atomic_t stopping;
@@ -258,6 +260,30 @@ static void show_list(table *x, unsigned now, int raw) {
 
 int control(const char *path, const char *command, const char *value,
             unsigned seconds) {
+  if (!strcmp(command, "pause") || !strcmp(command, "resume") ||
+      !strcmp(command, "pause-status")) {
+    const char *file = getenv("HP_PAUSE_FILE");
+    int write_mode = strcmp(command, "pause-status") != 0;
+    int fd = file ? open(file, O_NOFOLLOW | O_NONBLOCK |
+                         (write_mode ? O_RDWR : O_RDONLY)) : -1;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != 4) {
+      if (fd >= 0)
+        close(fd);
+      fprintf(stderr, "请设置 HP_PAUSE_FILE 指向 Nginx 的暂停文件\n");
+      return 2;
+    }
+    _Atomic uint32_t *deadline = mmap(NULL, 4, PROT_READ |
+        (write_mode ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
+    close(fd);
+    if (deadline == MAP_FAILED)
+      return 2;
+    if (write_mode)
+      *deadline = !strcmp(command, "resume") ? 0 : time(NULL) + atoi(value);
+    printf("pause_until=%u\n", (unsigned)*deadline);
+    munmap(deadline, 4);
+    return 0;
+  }
   table *x = attach_table(path, 0);
   ip k = {0, 0};
   unsigned now = time(NULL), f = 0;

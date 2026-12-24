@@ -65,7 +65,9 @@ jobs:
           $recipe = $recipe.Replace($anchor, $anchor + $flags)
           $recipe = $recipe.Insert($start + 1, "COPY local-modules/ /usr/src/local-modules/`n")
           $ctl = New-Item -ItemType Directory -Path upstream/local-ctl
-          foreach ($source in 'main.rs', 'store.c', 'table.c', 'table.h') {
+          New-Item -ItemType Directory -Path "$($ctl.FullName)/dashboard" | Out-Null
+          Copy-Item modules/honeypot/dashboard/collectors.py "$($ctl.FullName)/dashboard/"
+          foreach ($source in 'main.rs', 'terminal.py', 'store.c', 'table.c', 'table.h') {
             Copy-Item -LiteralPath "modules/honeypot/$source" -Destination $ctl.FullName
           }
           $runtime = [regex]::Matches($recipe, '(?m)^FROM (alpine:[^\s]+)[ \t]*\r?$')
@@ -78,7 +80,7 @@ jobs:
             'COPY local-ctl/ ./'
             'RUN gcc -std=gnu17 -O3 -c table.c store.c && rustc --edition=2021 -O main.rs -C link-arg=table.o -C link-arg=store.o -C link-arg=-lsqlite3 -o honeypotctl'
             "FROM $alpine"
-            'RUN apk add --no-cache sqlite-libs libgcc'
+            'RUN apk add --no-cache sqlite-libs libgcc python3 py3-maxminddb ncurses-terminfo-base'
             'COPY --from=ctlbuild /src/honeypotctl /usr/local/bin/honeypotctl'
           ) -join "`n"
           $recipe = $recipe.Remove($runtime[0].Index, $runtime[0].Length).Insert($runtime[0].Index, $stage)
@@ -123,6 +125,9 @@ jobs:
           docker @opts init
           docker @opts status
           docker @opts list
+          docker run --rm --network none --entrypoint /usr/bin/python3 $image -I -c 'import curses, maxminddb; curses.setupterm("xterm-256color")'
+          $stats = docker @opts stats --json | ConvertFrom-Json
+          if ($stats.table.capacity -ne 32) { throw 'Unexpected terminal statistics' }
           $state = docker @opts status --raw
           if ($state -notmatch '^automatic=0 capacity=32 ') { throw 'Cannot read shared table' }
       - uses: docker/login-action@v3

@@ -8,6 +8,6 @@ FROM alpine:3.24
 RUN apk add --no-cache python3 py3-maxminddb
 WORKDIR /opt/honeypot
 COPY --from=table /src/libhptable.so ./
-COPY dashboard/server.py dashboard/control.py dashboard/app.js dashboard/theme.js dashboard/index.html dashboard/style.css dashboard/land.json ./
+COPY dashboard/collectors.py dashboard/server.py dashboard/control.py dashboard/app.js dashboard/theme.js dashboard/index.html dashboard/style.css dashboard/land.json ./
 USER 65532:65532
 ENTRYPOINT ["python3", "-B", "server.py"]
