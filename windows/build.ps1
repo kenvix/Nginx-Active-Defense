@@ -26,7 +26,7 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 $env:VSLANG = '1033'
-$env:PATH = "$env:PATH;$(Split-Path $Bash)"
+$compilerPath = $env:PATH
 $src = Join-Path $work "nginx-$version"
 foreach ($module in 'moenet', 'socks') {
     $null = New-Item -ItemType Directory -Path "$src\$module"
@@ -48,8 +48,20 @@ try {
         '--with-http_stub_status_module', '--with-pcre=../pcre2-10.47', '--with-zlib=../zlib-1.3.2',
         '--add-module=moenet', '--add-module=socks'
     )
-    & $Bash ./configure @flags
-    nmake.exe /nologo /f objs/Makefile objs/nginx.exe > "$work\compile.log"
+    # Use the same MSYS2 runtime for Bash and its text processing utilities.
+    try {
+        $env:PATH = "$(Split-Path $Bash);$compilerPath"
+        & $Bash ./configure @flags
+    } finally {
+        $env:PATH = $compilerPath
+    }
+    try {
+        nmake.exe /nologo /f objs/Makefile objs/nginx.exe > "$work\compile.log"
+    } catch {
+        Get-Content -LiteralPath objs/Makefile -TotalCount 12
+        Get-Content -LiteralPath "$work\compile.log" -Tail 30
+        throw
+    }
     & .\objs\nginx.exe -V
 } finally {
     Pop-Location
