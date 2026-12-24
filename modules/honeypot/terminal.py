@@ -57,27 +57,27 @@ def stats(hours):
 
 
 def stat_lines(data):
-    yield from data["status"].splitlines()
-    if data["pause_until"] is not None:
-        yield ("暂停至 " + stamp(data["pause_until"]) if data["pause_until"] > data["generated"]
-               else "拦截已启用")
+    table = data["table"]
+    yield grid(("自动封禁占用", f"{table['automatic']:,} / {table['capacity']:,}",
+                "变更次数", f"{table['changes']:,}"), (12, 19, 8, 14))
     counts = data["counts"]
     if counts:
-        yield "自动 {auto}   协议 {protocol}   手动 {manual}   白名单 {white}   IPv4 {v4}   IPv6 {v6}".format(**counts)
+        yield grid(("自动", "协议", "手动", "白名单", "IPv4", "IPv6"), (8,)*6)
+        yield grid([counts[k] for k in ("auto", "protocol", "manual", "white", "v4", "v6")], (8,)*6)
     else:
         yield "数据库统计不可用"
     if data["rules"] is None:
         yield "规则统计不可用 · 请检查 HP_METRICS"
         return
-    yield f"近 {data['hours']} 小时   规则命中 {data['hits']}"
     bins = [0] * 12
     end = data["generated"] // 300
     for epoch, *values in data["buckets"]:
         bins[11 - (end - epoch // 300) // data["hours"]] += sum(values[:8])
-    yield "命中趋势  " + spark(bins) + "  现在"
+    yield f"近 {data['hours']} 小时命中 {data['hits']:,}    趋势 {spark(bins)}"
+    yield grid(("规则", "    命中次数", "相对数量"), (16, 12, 20))
     peak = max(data["rules"].values()) or 1
     for name, n in data["rules"].items():
-        yield f"{n:>10}  {name}  " + "▰" * round(n * 20 / peak)
+        yield grid((name, f"{n:>12,}", "█" * round(n * 20 / peak)), (16, 12, 20))
 
 
 def locate(rows):
@@ -141,12 +141,51 @@ def stamp(n):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(n)) if n else "永久"
 
 
+def cell_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def cells(text):
+    return sum(cell_width(ch) for ch in text)
+
+
+def grid(values, widths):
+    fields = []
+    for value, width in zip(values, widths):
+        text = str(value)
+        if cells(text) > width:
+            text = fit(text, width - 1) + "…"
+        fields.append(text + " " * (width - cells(text)))
+    return "  ".join(fields)
+
+
+def row_table(rows, width, tcp_view):
+    ip_width = min(max([15] + [len(row["ip"]) for row in rows]),
+                   max(15, width - (46 if tcp_view else 36)))
+    if tcp_view:
+        widths = [ip_width, 6, 6, 9, 9]
+        labels = ["对端 IP", "对端", "本地", "发送(B)", "接收(B)"]
+        values = [(r["ip"], r["remote"], r["port"], r["tx"], r["rx"]) for r in rows]
+    else:
+        widths = [ip_width, 8, 16]
+        labels = ["IP 地址", "类型", "到期时间（本地）"]
+        values = [(r["ip"], label(r["flags"]), stamp(r["expires"])) for r in rows]
+    spare = width - sum(widths) - 2 * len(widths)
+    if spare >= 4:
+        widths.append(spare)
+        labels.append("地区")
+        values = [(*v, r.get("region") or "-") for v, r in zip(values, rows)]
+    return grid(labels, widths), [grid(v, widths) for v in values]
+
+
 def fit(text, width):
     out = []
     for ch in text:
         if not ch.isprintable():
             ch = " "
-        width -= 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        width -= cell_width(ch)
         if width < 0:
             break
         out.append(ch)
@@ -178,7 +217,8 @@ def screen(win):
     def help_page():
         guide = [
             "浏览与查询",
-            "1 封禁与白名单    2 威胁统计    3 Nginx    4 TCP 连接",
+            "1 封禁与白名单    2 威胁统计    3 Nginx    4 连接管理",
+            "Tab 切换页面，Esc 返回封禁列表，回车查看选中记录。",
             "↑ ↓ 或 k j 选择记录    ← → 或 PgUp PgDn 翻页",
             "/ 搜索 IP 或连接端口，清空后回车可重置搜索",
             "h 切换统计时段（1 小时、24 小时、7 天）",
@@ -205,7 +245,7 @@ def screen(win):
             win.erase()
             put(0, "HoneyPot 操作帮助", accent)
             for n, line in enumerate(guide[top:top+page], top):
-                put(n-top+1, line, accent if n in (0, 6, 13) else 0)
+                put(n-top+1, line, accent if n in (0, 7, 14) else 0)
             put(height-1, "↑↓ 滚动   PgUp/PgDn 翻页   Esc / q / ? 返回", accent)
             key = read_key()
             if key in ("q", "?", "\x1b", c.KEY_F1, "\n", "\r"):
@@ -245,7 +285,12 @@ def screen(win):
         height, width = win.getmaxyx()
         size = max(1, height - 8)
         win.erase()
-        put(0, " HoneyPot   1 封禁与白名单   2 威胁统计   3 Nginx   4 TCP 连接", accent)
+        put(0, "HoneyPot", accent)
+        if width >= 65 and height >= 12:
+            xpos = 10
+            for n, name in enumerate(("1 封禁与白名单", "2 威胁统计", "3 Nginx", "4 连接管理")):
+                win.addstr(0, xpos, " " + name + " ", c.A_REVERSE | c.A_BOLD if n == tab else accent)
+                xpos += cells(name) + 3
         if height < 12 or width < 65:
             put(1, "请将终端调整至至少 65 × 12，按 q 退出")
             if read_key() == "q":
@@ -253,36 +298,51 @@ def screen(win):
             refresh = True
             continue
         if refresh:
-            rows, lines, title = [], [], ""
+            rows, lines, title, heading = [], [], "", ""
             try:
                 if tab == 0:
                     summary = dict(f.split("=") for f in native("status", "--raw").split())
-                    title = "自动封禁 {automatic} / {capacity}   变更 {changes}".format(**summary)
+                    try:
+                        since = (int(time.time()) // 300 - 287) * 300
+                        hits = sum(sum(b[1:9]) for b in counters(int(time.time())) if b[0] >= since)
+                    except (OSError, ValueError):
+                        hits = "-"
+                    try:
+                        total = connections()["total"]
+                    except (OSError, ValueError):
+                        total = "-"
+                    title = f"自动封禁 {summary['automatic']}   24h 命中 {hits}   TCP 连接 {total}"
                     if query:
                         title += "  /" + query
                     rows = records(offset, size, query)
-                    lines = [f"{r['ip']:<16} {label(r['flags'])}  {stamp(r['expires'])}  {r.get('region','')}" for r in rows]
+                    heading, lines = row_table(rows, width - 1, False)
                 elif tab == 1:
                     lines = list(stat_lines(stats(hours)))
-                    title = "威胁统计   h 切换时段"
+                    title = f"威胁统计   最近 {hours} 小时   h 切换时段"
+                    heading = "封禁概况与规则分布"
                 elif tab == 2:
                     sample = nginx()
                     tick = time.monotonic()
                     if not history or tick - history[-1][0] >= 1:
                         history.append((tick, sample))
-                    lines = [f"{k}    {v:,}" for k, v in zip(NGINX, sample.values())]
-                    lines.append("活跃连接  " + spark([d["active"] for _, d in history]))
+                    heading = grid(("指标", "          当前值"), (14, 16))
+                    lines = [grid((k, f"{v:>16,}"), (14, 16)) for k, v in zip(NGINX, sample.values())]
+                    lines.append(grid(("活跃连接趋势", spark([d["active"] for _, d in history])), (14, 48)))
                     if len(history) > 1:
                         last, prev = history[-2]
                         if sample["requests"] >= prev["requests"]:
                             rate = (sample["requests"] - prev["requests"]) / (tick - last)
-                            lines.append(f"请求速率  {rate:.2f} 次/秒")
+                            lines.append(grid(("每秒请求", f"{rate:>16.2f}"), (14, 16)))
                     title = "Nginx · stub_status"
                 else:
                     data = tcp()
-                    title = f"已建立 {data['total']}   列出 {len(data['rows'])}   发送 / 接收队列 (B)   /{query}"
-                    rows = [r for r in data["rows"] if query in endpoint(r).lower()][offset:]
-                    lines = [f"{endpoint(r):<32} {r['tx']:>7} / {r['rx']:<7} {r.get('region','')}" for r in rows]
+                    matches = [r for r in data["rows"] if query in endpoint(r).lower()]
+                    title = f"TCP 已建立 {data['total']}   显示 {len(matches)}"
+                    title += "   " + ("可关闭连接" if Path(CLOSE_SOCKET).is_socket() else "关闭服务未启用")
+                    if query:
+                        title += "   /" + query
+                    rows = matches[offset:]
+                    heading, lines = row_table(rows, width - 1, True)
                 if tab in (1, 2):
                     lines = lines[offset:]
                 if offset and not lines:
@@ -298,13 +358,16 @@ def screen(win):
         index = min(index, max(0, min(size, len(lines)) - 1))
         selected = rows[index] if rows else None
         put(1, title)
-        put(2, ["IP 地址           类型      到期时间（本地）   地区", "统计概览", "连接与请求", "TCP 对端 → 本地端口              发送 / 接收     地区"][tab], accent)
+        put(2, heading, accent)
         for i, line in enumerate(lines[:size] or ["暂无记录"]):
             put(i + 3, line, c.A_REVERSE if i == index and selected else 0)
-        put(height-5, f"第 {offset//size+1} 页   ↑↓ 选择   ←→ 翻页   / 搜索   r 刷新   q 退出", accent)
-        put(height-4, "b 封禁   a 白名单   u 移除   i 查询   X 全部解封")
-        put(height-3, "? / F1 帮助   p 暂停   R 恢复   " + ("x 关闭所选 TCP 连接" if tab == 3 else ""), accent)
-        put(height-2, message)
+        put(height-5, f"第 {offset//size+1} 页   ↑↓ 选择   ←→ 翻页   Tab 切换   r 刷新   q 退出", accent)
+        put(height-4, ("回车 详情   b 封禁   a 白名单   u 移除   / 搜索   X 全部解封",
+                       "h 切换时段   1 小时 / 24 小时 / 7 天   Esc 返回",
+                       "每 10 秒刷新连接和请求统计   Esc 返回",
+                       "回车 管理连接   x 关闭连接   b 封禁 IP   a 白名单   / 搜索")[tab])
+        put(height-3, "? / F1 帮助   p 暂停   R 恢复   i 查询 IP", accent)
+        put(height-2, message or (selected["ip"] if selected else ""))
         win.timeout(10000)
         try:
             key = read_key()
@@ -319,6 +382,30 @@ def screen(win):
                 help_page()
                 refresh = True
                 continue
+            if key == "\t":
+                key = str((tab + 1) % 4 + 1)
+            elif key == "\x1b":
+                key = "1"
+            elif key in ("\n", "\r", c.KEY_ENTER) and selected:
+                win.erase()
+                put(0, "连接管理" if tab == 3 else "记录详情", accent)
+                put(2, "IP      " + selected["ip"])
+                put(3, "地区    " + (selected.get("region") or "-"))
+                if tab == 3:
+                    put(4, f"端口    对端 {selected['remote']}   本地 {selected['port']}")
+                    put(5, f"队列    发送 {selected['tx']} B   接收 {selected['rx']} B")
+                    put(6, "本地    " + selected["local"])
+                    put(7, "x 关闭此连接" if Path(CLOSE_SOCKET).is_socket() else "关闭服务未启用", accent)
+                else:
+                    put(4, "类型    " + label(selected["flags"]))
+                    put(5, "到期    " + stamp(selected["expires"]))
+                    put(6, "活动    " + stamp(selected["touched"]))
+                    put(7, "u 移除此记录", accent)
+                put(9, "b 封禁 IP   a 加入白名单   i 查询 IP   Esc 返回", accent)
+                win.timeout(-1)
+                key = read_key()
+                if key not in ("a", "b", "i", "x" if tab == 3 else "u"):
+                    continue
             if key in ("1", "2", "3", "4", c.KEY_RESIZE):
                 if key != c.KEY_RESIZE:
                     tab = int(key)-1
@@ -373,8 +460,11 @@ def screen(win):
             elif key == "R" and ask("恢复拦截", True):
                 native("resume")
                 message = "已恢复拦截"
-            elif key == "x" and tab == 3 and selected and ask("关闭 " + endpoint(selected), True):
-                message = disconnect(selected["id"])
+            elif key == "x" and tab == 3 and selected:
+                if not Path(CLOSE_SOCKET).is_socket():
+                    message = "未启用宿主机连接管理服务"
+                elif ask("关闭 " + endpoint(selected), True):
+                    message = disconnect(selected["id"])
         except ERRORS as exc:
             message = str(exc)
         refresh = True
@@ -404,8 +494,13 @@ def main():
         lines = (f"{k}  {v}" for k, v in zip(NGINX, data.values()))
     elif cmd == "connections" and not args:
         data = tcp()
-        lines = [f"已建立 {data['total']}  列出 {len(data['rows'])}  TCP 对端 → 本地端口  发送/接收 (B)  地区  ID"]
-        lines += [f"{endpoint(r):<32} {r['tx']}/{r['rx']}  {r.get('region','')}  {r['id']}" for r in data["rows"]]
+        rows = data["rows"]
+        region = max([4] + [cells(r.get("region", "")) for r in rows])
+        widths = [max([15] + [len(r["ip"]) for r in rows]), 6, 6, 10, 10, region]
+        lines = [f"已建立 {data['total']}  列出 {len(rows)}",
+                 grid(("对端 IP", "对端", "本地", "发送(B)", "接收(B)", "地区"), widths) + "  ID"]
+        lines += [grid((r["ip"], r["remote"], r["port"], r["tx"], r["rx"],
+                        r.get("region") or "-"), widths) + "  " + r["id"] for r in rows]
     else:
         raise ValueError("参数错误，请查看 honeypotctl --help")
     print(json.dumps(data, ensure_ascii=False) if raw else "\n".join(lines))

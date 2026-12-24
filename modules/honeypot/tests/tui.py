@@ -1,3 +1,5 @@
+import ast
+import unicodedata
 import errno
 import fcntl
 import http.server
@@ -189,7 +191,29 @@ def json_command(*args):
     return value
 
 
+def check_columns():
+    tree = ast.parse((SRC / "terminal.py").read_text(encoding="utf-8"))
+    names = {"cell_width", "cells", "fit", "grid", "label", "stamp", "row_table"}
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    scope = dict(unicodedata=unicodedata, time=time)
+    exec(compile(tree, "terminal.py", "exec"), scope)
+    cells = scope["cells"]
+    for width in (64, 79, 109):
+        rows = [dict(ip=addr, flags=flag, expires=expires, region="中国 · 上海", remote=12345,
+                     port=443, tx=123, rx=456) for addr, flag, expires in
+                [("192.0.2.1", 4, 0), ("2001:db8:1111:2222:3333:4444:5555:6666", 2, 2000000000)]]
+        for tcp in (False, True):
+            header, lines = scope["row_table"](rows, width, tcp)
+            assert all(cells(line) == cells(header) <= width for line in lines)
+            for line, tag in zip(lines, ("白名单", "手动封禁")):
+                col = "12345" if tcp else tag
+                assert cells(line.split(col)[0]) == cells(header.split("对端  " if tcp else "类型")[0])
+                if "地区" in header:
+                    assert cells(line.split("中国")[0]) == cells(header.split("地区")[0])
+
+
 def main():
+    check_columns()
     compile_ctl()
     cli("init")
 
@@ -231,6 +255,12 @@ def main():
     session = TerminalSession()
     try:
         session.wait_for("HoneyPot")
+        session.wait_for("4 连接管理")
+        for key, marker in [("\t", "封禁概况与规则分布"), ("3", "每 10 秒刷新连接和请求统计"),
+                            ("4", "管理连接"), ("\x1b", "详情")]:
+            start = len(session.output)
+            session.write(key)
+            session.wait_for(marker, start=start)
         check_help_return(session, "?", "\x1b")
         check_help_return(session, b"\x1bOP", "q")
         enter_confirmed_action(session, "b", "203.0.113.10 60")
@@ -293,7 +323,7 @@ def main():
         start = len(session.output)
         session.write("?")
         first_page = session.wait_for("Esc / q / ? 返回", start=start)
-        assert "HoneyPot 操作帮助" in first_page, first_page
+        assert "操作帮助" in first_page, first_page
         assert "浏览与查询" in first_page, first_page
         assert "y 确认操作" not in first_page, first_page
         start = len(session.output)
