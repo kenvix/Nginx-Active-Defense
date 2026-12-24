@@ -4,7 +4,7 @@
 
 ## Docker Hub 镜像
 
-使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot 和 [MoeNet](modules/moenet/README.md)，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
+使用 `docker pull kenvix/nginx:latest` 获取 Linux amd64 和 arm64 镜像。Docker 会按宿主机架构自动选择版本。镜像沿用 [macbre/docker-nginx-http3](https://github.com/macbre/docker-nginx-http3) 的运行环境和默认配置，静态链接 HoneyPot、[MoeNet](modules/moenet/README.md) 和 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)，并包含 `/usr/local/bin/honeypotctl`。Nginx 和管理程序使用同一版本的 musl。
 
 Nginx 和保存服务均可使用 `kenvix/nginx:latest`。在 Compose 的 `honeypotd` 服务中设置 `entrypoint: ["/usr/local/bin/honeypotctl"]` 和 `command: ["serve"]`。两个服务需使用相同架构，并对挂载到 `/run/honeypot` 的同一目录具有读写权限。将 `HP_DB` 指向持久化目录中的数据库文件。首次创建数据库时执行 `docker compose run --rm --no-deps honeypotd init`。运行期间只启动一个保存进程。使用 `docker compose exec -T honeypotd honeypotctl status` 查询状态。
 
@@ -66,7 +66,7 @@ python3 test.py /path/to/nginx-source
 
 GitHub Actions 会自动发现 `modules/` 下含有 `config` 文件的目录，并将这些模块加入同一次 Nginx 配置与构建流程。新增模块如需额外系统依赖，应同时更新 `.github/workflows/ci.yml`。
 
-Linux CI 还会单独检出上游 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)（固定为 v2.1），作为动态模块加入同一轮 Nginx 构建，并在上传的产物中包含其 `.so`。
+Linux CI 与 Docker 发布工作流还会单独检出上游 [socks-nginx-module](https://github.com/dannote/socks-nginx-module)（固定为 v2.1）：前者将其作为动态模块加入同一轮 Nginx 构建并在上传的产物中包含其 `.so`，后者将其静态编译进 Docker 镜像。
 
 ## 添加模块
 
