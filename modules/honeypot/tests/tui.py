@@ -311,7 +311,7 @@ def main():
     # Explicit tui mode also starts on a terminal, and Ctrl-C restores termios.
     session = TerminalSession(("tui",))
     try:
-        session.wait_for("HoneyPot")
+        session.wait_for("F1 帮助")
         session.write(b"\x03")
         assert session.wait_exit() == 0
         session.assert_restored()

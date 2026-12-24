@@ -155,6 +155,7 @@ def fit(text, width):
 
 def screen(win):
     import curses as c
+    c.raw()
     c.curs_set(0)
     c.set_escdelay(40)
     accent = c.A_BOLD
@@ -162,6 +163,12 @@ def screen(win):
         c.use_default_colors()
         c.init_pair(1, c.COLOR_CYAN, -1)
         accent |= c.color_pair(1)
+
+    def read_key():
+        key = win.get_wch()
+        if key == "\x03":
+            raise KeyboardInterrupt
+        return key
 
     def put(y, s, style=0):
         h, w = win.getmaxyx()
@@ -200,7 +207,7 @@ def screen(win):
             for n, line in enumerate(guide[top:top+page], top):
                 put(n-top+1, line, accent if n in (0, 6, 13) else 0)
             put(height-1, "↑↓ 滚动   PgUp/PgDn 翻页   Esc / q / ? 返回", accent)
-            key = win.get_wch()
+            key = read_key()
             if key in ("q", "?", "\x1b", c.KEY_F1, "\n", "\r"):
                 return
             if key in (c.KEY_DOWN, "j", c.KEY_NPAGE, c.KEY_RIGHT):
@@ -216,7 +223,7 @@ def screen(win):
             win.move(y, 0)
             win.clrtoeol()
             put(y, title + (" [y/N]" if confirm else " " + buf + "▏"), accent)
-            key = win.get_wch()
+            key = read_key()
             if confirm:
                 return key in ("y", "Y") and len(fit(title + " [y/N]", win.getmaxyx()[1]-1)) == len(title)+6
             if key in ("\n", "\r", c.KEY_ENTER):
@@ -241,7 +248,7 @@ def screen(win):
         put(0, " HoneyPot   1 封禁与白名单   2 威胁统计   3 Nginx   4 TCP 连接", accent)
         if height < 12 or width < 65:
             put(1, "请将终端调整至至少 65 × 12，按 q 退出")
-            if win.getch() == ord("q"):
+            if read_key() == "q":
                 return
             refresh = True
             continue
@@ -300,7 +307,7 @@ def screen(win):
         put(height-2, message)
         win.timeout(10000)
         try:
-            key = win.get_wch()
+            key = read_key()
         except c.error:
             refresh = True
             continue
